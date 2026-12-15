@@ -22,6 +22,21 @@ llm = ChatGoogleGenerativeAI(
 )
 
 
+def _extract_text(content: Any) -> str:
+    """Chuẩn hóa response.content (có thể là str hoặc list block của Gemini 3) thành str thuần."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "".join(parts)
+    return str(content) if content is not None else ""
+
+
 class GraphState(TypedDict):
     document_id: int
     query: str
@@ -58,7 +73,7 @@ def contextualize_node(state: GraphState) -> Dict[str, Any]:
         }
 
     history_text = "\n".join(
-        [f"{m['role']}: {m['content'][:300]}" for m in history[-4:]]
+        [f"{m['role']}: {str(m['content'])[:300]}" for m in history[-4:]]
     )
     prompt = (
         "Dựa vào lịch sử hội thoại sau, hãy viết lại câu hỏi mới nhất thành một câu hỏi độc lập, "
@@ -67,7 +82,7 @@ def contextualize_node(state: GraphState) -> Dict[str, Any]:
     )
     try:
         res = llm.invoke([HumanMessage(content=prompt)])
-        rewritten = res.content.strip() or query
+        rewritten = _extract_text(res.content).strip() or query
     except Exception:
         rewritten = query
 
@@ -98,7 +113,6 @@ def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
     if not top_docs:
         return {"documents": [], "used_web_search": False, "web_results": []}
 
-    # Dùng LLM kiểm tra xem tài liệu có thực sự chứa thông tin liên quan đến câu hỏi không
     preview = "\n---\n".join([d["content"][:300] for d in top_docs])
     grade_prompt = (
         "Bạn là bộ lọc kiểm tra độ liên quan. Hãy xem các đoạn trích từ tài liệu dưới đây có chứa thông tin "
@@ -109,7 +123,7 @@ def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
     )
     try:
         grade_res = llm.invoke([HumanMessage(content=grade_prompt)])
-        is_relevant = "YES" in grade_res.content.strip().upper()
+        is_relevant = "YES" in _extract_text(grade_res.content).strip().upper()
     except Exception:
         is_relevant = False
 
@@ -130,7 +144,7 @@ def rewrite_query_node(state: GraphState) -> Dict[str, Any]:
     )
     try:
         res = llm.invoke([HumanMessage(content=prompt)])
-        new_q = res.content.strip() or state["standalone_query"]
+        new_q = _extract_text(res.content).strip() or state["standalone_query"]
     except Exception:
         new_q = state["standalone_query"]
 
@@ -259,7 +273,7 @@ def generate_node(state: GraphState) -> Dict[str, Any]:
     )
 
     return {
-        "answer": response.content,
+        "answer": _extract_text(response.content),
         "citations": citations,
     }
 
