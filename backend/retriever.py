@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
-RERANKER_MODEL = os.getenv("RERANKER_MODEL", "gemini-2.5-flash")
+RERANKER_MODEL = os.getenv("RERANKER_MODEL", "gemini-3.5-flash-lite")
 
 _embeddings_model = GoogleGenerativeAIEmbeddings(
     model=EMBEDDING_MODEL,

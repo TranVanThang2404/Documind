@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-MAIN_MODEL = os.getenv("MAIN_MODEL", "gemini-2.5-flash")
+MAIN_MODEL = os.getenv("MAIN_MODEL", "gemini-3.5-flash-lite")
 
 llm = ChatGoogleGenerativeAI(
     model=MAIN_MODEL,
