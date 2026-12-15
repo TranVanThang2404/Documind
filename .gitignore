@@ -1,0 +1,22 @@
+# Môi trường & API Keys bí mật (TUYỆT ĐỐI KHÔNG PUSH)
+.env
+*.env
+.env.*
+
+# Môi trường ảo Python & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Thư viện Frontend & bản build tạm
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Thư mục lưu file upload tạm & IDE
+uploads/
+backend/uploads/
+.vscode/
+.idea/
+.DS_Store
