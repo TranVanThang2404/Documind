@@ -6,8 +6,10 @@ pgvector==0.3.6
 pydantic==2.10.4
 python-multipart==0.0.20
 python-dotenv==1.0.1
-pymupdf==1.25.1
-pymupdf4llm==0.0.17
+pymupdf
+pymupdf4llm
+arq
+redis
 langchain==0.3.14
 langchain-core==0.3.29
 langchain-community==0.3.14
