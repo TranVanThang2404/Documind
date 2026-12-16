@@ -1,7 +1,7 @@
 import os
 import re
 import logging
-from typing import List, Dict, Any, TypedDict
+from typing import List, Dict, Any, TypedDict, Optional
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_community.tools import DuckDuckGoSearchResults
@@ -34,7 +34,6 @@ _web_search_tool = DuckDuckGoSearchResults(num_results=4)
 
 
 def _invoke_llm_with_fallback(messages: List[Any]) -> str:
-    """Gọi LLM chính, tự động chuyển sang Fallback model nếu gặp lỗi quá tải 429/503."""
     try:
         res = _primary_llm.invoke(messages)
         return _extract_text(res.content)
@@ -44,8 +43,9 @@ def _invoke_llm_with_fallback(messages: List[Any]) -> str:
         return _extract_text(res.content)
 
 
-class AgentState(TypedDict):
-    document_id: int
+class AgentState(TypedDict, total=False):
+    document_id: Optional[int]
+    document_ids: Optional[List[int]]
     query: str
     standalone_query: str
     chat_history: List[Dict[str, str]]
@@ -59,16 +59,23 @@ class AgentState(TypedDict):
 
 
 def rewrite_query(state: AgentState) -> Dict[str, Any]:
-    """Viết lại câu hỏi độc lập dựa trên lịch sử hội thoại và nhận diện câu hỏi tóm tắt / định vị trang."""
     query = state["query"]
     history = state.get("chat_history", [])
     rewrite_count = state.get("rewrite_count", 0)
 
-    # Nếu người dùng hỏi đích danh số trang ('trang 2', 'page 5'), giữ nguyên query để retriever lọc theo metadata
     if re.search(r"(?:trang|page)\s*\d+", query.lower()):
         return {"standalone_query": query, "is_summary_query": False}
 
-    summary_keywords = ["tóm tắt", "tổng quan", "nội dung chính", "toàn bộ tài liệu", "mục lục", "summary", "overview"]
+    summary_keywords = [
+        "tóm tắt",
+        "tổng quan",
+        "nội dung chính",
+        "toàn bộ tài liệu",
+        "mục lục",
+        "summary",
+        "overview",
+        "so sánh các tài liệu",
+    ]
     is_summary = any(kw in query.lower() for kw in summary_keywords)
 
     if not history and rewrite_count == 0:
@@ -89,21 +96,27 @@ def rewrite_query(state: AgentState) -> Dict[str, Any]:
 
 
 def retrieve(state: AgentState) -> Dict[str, Any]:
-    """Truy xuất ngữ cảnh từ PostgreSQL + pgvector + Reranker."""
     db = SessionLocal()
     try:
-        doc_id = state["document_id"]
+        doc_id = state.get("document_id")
+        doc_ids = state.get("document_ids")
         if state.get("is_summary_query"):
-            docs = get_document_overview_chunks(db, doc_id, max_chunks=12)
+            docs = get_document_overview_chunks(db, document_id=doc_id, max_chunks=12, document_ids=doc_ids)
         else:
-            docs = hybrid_search_and_rerank(db, doc_id, state["standalone_query"], candidate_k=8, final_k=5)
+            docs = hybrid_search_and_rerank(
+                db,
+                document_id=doc_id,
+                query=state["standalone_query"],
+                candidate_k=10,
+                final_k=6,
+                document_ids=doc_ids,
+            )
         return {"documents": docs}
     finally:
         db.close()
 
 
 def grade_documents(state: AgentState) -> str:
-    """Đánh giá chất lượng tài liệu truy xuất để quyết định Generate, Rewrite hay Web Search."""
     docs = state.get("documents", [])
     if state.get("is_summary_query") and docs:
         return "generate"
@@ -112,7 +125,6 @@ def grade_documents(state: AgentState) -> str:
         return "web_search" if state.get("rewrite_count", 0) >= 1 else "transform_query"
 
     top_score = max(d.get("score", 0.0) for d in docs)
-    # Điểm reranker >= 4.0 (hoặc RRF score > 0 nếu fallback) là đủ thông tin trả lời
     if top_score >= 4.0 or (0 < top_score < 1.0):
         return "generate"
 
@@ -122,7 +134,6 @@ def grade_documents(state: AgentState) -> str:
 
 
 def transform_query(state: AgentState) -> Dict[str, Any]:
-    """Mở rộng từ khóa tìm kiếm nếu lần truy xuất đầu chưa đạt ngưỡng liên quan."""
     q = state["standalone_query"]
     prompt = (
         "Câu truy vấn sau chưa tìm được đoạn văn bản khớp chính xác trong tài liệu. "
@@ -138,7 +149,6 @@ def transform_query(state: AgentState) -> Dict[str, Any]:
 
 
 def web_search(state: AgentState) -> Dict[str, Any]:
-    """Fallback tìm kiếm ngoài Internet khi tài liệu không chứa thông tin."""
     try:
         raw = _web_search_tool.invoke(state["standalone_query"])
         return {
@@ -151,33 +161,46 @@ def web_search(state: AgentState) -> Dict[str, Any]:
 
 
 def generate(state: AgentState) -> Dict[str, Any]:
-    """Tổng hợp câu trả lời bám sát ngữ cảnh, bắt buộc gắn trích dẫn [Trang X] chính xác."""
     docs = state.get("documents", [])
     web_results = state.get("web_results", [])
     query = state["query"]
 
+    unique_doc_ids = {d.get("document_id") for d in docs if d.get("document_id") is not None}
+    is_multi_doc = len(unique_doc_ids) > 1
+
     context_blocks = []
     for d in docs:
-        context_blocks.append(f"--- NGUỒN [Trang {d['page_number']}] ---\n{d['content']}")
+        doc_title = d.get("document_title", f"Tài liệu #{d.get('document_id', '')}")
+        if is_multi_doc:
+            context_blocks.append(f"--- NGUỒN [{doc_title} - Trang {d['page_number']}] ---\n{d['content']}")
+        else:
+            context_blocks.append(f"--- NGUỒN [Trang {d['page_number']}] ---\n{d['content']}")
 
     for w in web_results:
         context_blocks.append(f"--- NGUỒN [Web Search] ---\n{w['content']}")
 
     full_context = "\n\n".join(context_blocks) if context_blocks else "Không có ngữ cảnh."
 
+    citation_rule = (
+        "2. BẮT BUỘC gắn trích dẫn nguồn theo đúng định dạng `[Tên tài liệu - Trang X]` (hoặc `[Trang X]` nếu chỉ có 1 tài liệu) ngay cuối mỗi ý chính, bảng so sánh hoặc kết luận.\n"
+        if is_multi_doc
+        else "2. BẮT BUỘC gắn trích dẫn nguồn theo đúng định dạng `[Trang X]` ngay cuối mỗi ý chính, mỗi bước trích xuất dữ liệu hoặc kết luận (ví dụ: `... [Trang 3].`).\n"
+    )
+
     system_prompt = (
         "Bạn là trợ lý phân tích tài liệu chính xác cao của DocuMind AI.\n"
         "QUY TẮC BẮT BUỘC:\n"
         "1. Chỉ sử dụng dữ kiện, số liệu, công thức và đề bài có trong NGỮ CẢNH được cung cấp. Tuyệt đối không bịa đặt thông tin ngoài tài liệu.\n"
-        "2. BẮT BUỘC gắn trích dẫn nguồn theo đúng định dạng `[Trang X]` ngay cuối mỗi ý chính, mỗi bước trích xuất dữ liệu hoặc kết luận (ví dụ: `... [Trang 3].`).\n"
-        "3. Với bài toán hoặc câu hỏi tính toán: trích dẫn nguyên văn đề bài/dữ kiện từ ngữ cảnh kèm `[Trang X]`, sau đó trình bày các bước tính toán ngắn gọn, chính xác và chốt đáp án cuối cùng kèm `[Trang X]`.\n"
-        "4. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ tài liệu không đề cập."
+        f"{citation_rule}"
+        "3. Nếu ngữ cảnh chứa nhiều tài liệu và người dùng yêu cầu so sánh/tổng hợp: hãy đối chiếu rõ ràng điểm giống và khác nhau giữa từng tài liệu kèm trích dẫn cụ thể.\n"
+        "4. Với bài toán hoặc câu hỏi tính toán: trích dẫn nguyên văn đề bài/dữ kiện từ ngữ cảnh kèm trích dẫn trang, trình bày các bước tính toán ngắn gọn và chốt đáp án cuối cùng.\n"
+        "5. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ tài liệu không đề cập."
     )
 
     user_prompt = (
         f"NGỮ CẢNH TÀI LIỆU:\n{full_context}\n\n"
         f"CÂU HỎI CỦA NGƯỜI DÙNG: {query}\n\n"
-        "Hãy trả lời rõ ràng, chính xác bằng tiếng Việt và đảm bảo mọi thông tin trích từ tài liệu đều có gắn `[Trang X]`:"
+        "Hãy trả lời rõ ràng, chính xác bằng tiếng Việt và đảm bảo mọi thông tin trích từ tài liệu đều có gắn trích dẫn nguồn:"
     )
 
     answer = _invoke_llm_with_fallback(
@@ -187,14 +210,15 @@ def generate(state: AgentState) -> Dict[str, Any]:
         ]
     )
 
-    # Trích xuất danh sách citations phục vụ PDF Highlighter trên Frontend
-    cited_pages = set(int(p) for p in re.findall(r"\[Trang\s*(\d+)\]", answer))
+    cited_pages = set(int(p) for p in re.findall(r"Trang\s*(\d+)", answer))
     citations = []
     for d in docs:
         if not cited_pages or d["page_number"] in cited_pages:
             citations.append(
                 {
                     "chunk_id": d["chunk_id"],
+                    "document_id": d.get("document_id"),
+                    "document_title": d.get("document_title"),
                     "page_number": d["page_number"],
                     "snippet": d["content"][:220],
                     "score": round(float(d.get("score", 0.0)), 3),
@@ -203,7 +227,7 @@ def generate(state: AgentState) -> Dict[str, Any]:
 
     return {
         "answer": answer,
-        "citations": citations[:5],
+        "citations": citations[:6],
     }
 
 

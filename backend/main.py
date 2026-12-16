@@ -2,7 +2,7 @@ import os
 import json
 import uuid
 import logging
-from typing import Optional
+from typing import Optional, List
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -77,6 +77,7 @@ class LoginRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     document_id: int
+    document_ids: Optional[List[int]] = None
     query: str = Field(..., min_length=1, max_length=2000)
     conversation_id: Optional[int] = None
 
@@ -342,7 +343,7 @@ def delete_conversation(
     return {"message": "Conversation deleted"}
 
 
-# --- SSE CHAT STREAM + REDIS ANTI-SPAM LOCK ---
+# --- SSE CHAT STREAM (SINGLE & MULTI-DOCUMENT) + REDIS ANTI-SPAM LOCK ---
 @app.post("/api/chat/stream")
 async def chat_stream(
     payload: ChatRequest,
@@ -361,21 +362,34 @@ async def chat_stream(
         )
 
     try:
-        doc = (
+        # Chuẩn hóa danh sách tài liệu (hỗ trợ cả 1 tài liệu lẫn nhiều tài liệu cùng lúc)
+        target_doc_ids = [payload.document_id]
+        if payload.document_ids:
+            for did in payload.document_ids:
+                if did not in target_doc_ids:
+                    target_doc_ids.append(did)
+
+        docs = (
             db.query(Document)
             .filter(
-                Document.id == payload.document_id,
+                Document.id.in_(target_doc_ids),
                 Document.user_id == current_user.id,
             )
-            .first()
+            .all()
         )
-        if not doc:
+        if len(docs) != len(target_doc_ids):
             await app.state.redis_pool.delete(lock_key)
-            raise HTTPException(status_code=404, detail="Không tìm thấy tài liệu")
+            raise HTTPException(status_code=404, detail="Một hoặc nhiều tài liệu không tồn tại")
 
-        if doc.status != DocumentStatus.READY:
+        unready_docs = [d.filename for d in docs if d.status != DocumentStatus.READY]
+        if unready_docs:
             await app.state.redis_pool.delete(lock_key)
-            raise HTTPException(status_code=400, detail="Tài liệu chưa sẵn sàng để truy vấn")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Tài liệu chưa sẵn sàng để truy vấn: {', '.join(unready_docs)}",
+            )
+
+        primary_doc = next(d for d in docs if d.id == payload.document_id)
 
         if payload.conversation_id:
             conv = (
@@ -390,10 +404,11 @@ async def chat_stream(
                 await app.state.redis_pool.delete(lock_key)
                 raise HTTPException(status_code=404, detail="Không tìm thấy hội thoại")
         else:
-            title = payload.query.strip()[:60]
+            prefix = f"[+{len(target_doc_ids) - 1} tài liệu] " if len(target_doc_ids) > 1 else ""
+            title = (prefix + payload.query.strip())[:60]
             conv = Conversation(
                 user_id=current_user.id,
-                document_id=doc.id,
+                document_id=primary_doc.id,
                 title=title,
             )
             db.add(conv)
@@ -436,6 +451,7 @@ async def chat_stream(
 
             initial_state = {
                 "document_id": payload.document_id,
+                "document_ids": target_doc_ids,
                 "query": payload.query,
                 "standalone_query": payload.query,
                 "chat_history": chat_history,
@@ -449,11 +465,14 @@ async def chat_stream(
             }
 
             status_map = {
-                "contextualize": "Đang phân tích ngữ cảnh câu hỏi...",
-                "retrieve_and_rerank": "Đang truy xuất Hybrid SQL & chấm điểm Reranker...",
-                "rewrite_query": "Tài liệu chưa khớp, đang mở rộng từ khóa...",
+                "rewrite_query": "Đang phân tích ngữ cảnh câu hỏi...",
+                "retrieve": (
+                    f"Đang truy xuất & đối chiếu chéo {len(target_doc_ids)} tài liệu..."
+                    if len(target_doc_ids) > 1
+                    else "Đang truy xuất Hybrid SQL & chấm điểm Reranker..."
+                ),
+                "transform_query": "Tài liệu chưa khớp, đang mở rộng từ khóa...",
                 "web_search": "Không thấy trong tài liệu, đang tìm kiếm trên Internet...",
-                "summarize_map_reduce": "Đang tổng hợp toàn bộ các trang tài liệu...",
                 "generate": "Đang biên soạn câu trả lời chính xác...",
             }
 
