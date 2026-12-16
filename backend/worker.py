@@ -79,7 +79,8 @@ async def process_upload_job(ctx, doc_id: int, s3_key: str):
             for page_idx in range(len(pdf_doc)):
                 page = pdf_doc[page_idx]
                 page_num = page_idx + 1
-                page_text = page.get_text("text").strip()
+                # Loại bỏ ký tự NUL (\x00) để tránh lỗi PostgreSQL string literal
+                page_text = page.get_text("text").replace("\x00", "").strip()
                 if not page_text:
                     continue
 
@@ -91,9 +92,13 @@ async def process_upload_job(ctx, doc_id: int, s3_key: str):
 
                 split_texts = splitter.split_text(page_text)
                 for text_piece in split_texts:
+                    clean_piece = text_piece.replace("\x00", "").strip()
+                    if not clean_piece:
+                        continue
+
                     lines = [
                         ln.strip()
-                        for ln in text_piece.splitlines()
+                        for ln in clean_piece.splitlines()
                         if len(ln.strip()) >= 6
                     ]
                     matched_rects = []
@@ -102,8 +107,8 @@ async def process_upload_job(ctx, doc_id: int, s3_key: str):
                         if found:
                             matched_rects.extend(found)
 
-                    if not matched_rects and len(text_piece.strip()) >= 6:
-                        matched_rects = page.search_for(text_piece.strip()[:60])
+                    if not matched_rects and len(clean_piece) >= 6:
+                        matched_rects = page.search_for(clean_piece[:60])
 
                     bbox = {}
                     if matched_rects:
@@ -124,7 +129,7 @@ async def process_upload_job(ctx, doc_id: int, s3_key: str):
                     chunks_to_embed.append(
                         {
                             "page_number": page_num,
-                            "content": text_piece,
+                            "content": clean_piece,
                             "bbox": bbox,
                         }
                     )
