@@ -1,108 +1,205 @@
 import os
+import re
+import subprocess
+import tempfile
 import logging
+import fitz  # PyMuPDF
 import pymupdf4llm
-from sqlalchemy import text
+from arq.connections import RedisSettings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 
 from database import SessionLocal
-from models import Document, DocumentChunk
+from models import Document, DocumentChunk, DocumentStatus
+from storage import get_pdf_stream, upload_pdf_bytes
 
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
-
-_doc_embeddings = GoogleGenerativeAIEmbeddings(
-    model=EMBEDDING_MODEL,
-    api_key=GEMINI_API_KEY,
-    task_type="retrieval_document",
-    output_dimensionality=1024,
-)
-
-_text_splitter = RecursiveCharacterTextSplitter(
-    chunk_size=800,
-    chunk_overlap=150,
-    separators=["\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""],
-)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 
 
-def process_document_pipeline(document_id: int, file_path: str):
-    """
-    Pipeline xử lý tài liệu bất đồng bộ:
-    1. Trích xuất cấu trúc Markdown theo từng trang bằng PyMuPDF4LLM (giữ bảng biểu & công thức).
-    2. Chia đoạn thông minh theo ranh giới cấu trúc Markdown (RecursiveCharacterTextSplitter).
-    3. Sinh vector embedding 1024 chiều (gemini-embedding-001) theo batch.
-    4. Lưu vào PostgreSQL + pgvector và tạo chỉ mục GIN cho Full-Text Search.
-    """
+def convert_docx_to_pdf(docx_path: str, output_dir: str) -> str:
+    """Chuyển đổi file .docx sang .pdf bằng LibreOffice headless."""
+    cmd = [
+        "libreoffice",
+        "--headless",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        output_dir,
+        docx_path,
+    ]
+    subprocess.run(
+        cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90
+    )
+    base_name = os.path.splitext(os.path.basename(docx_path))[0]
+    return os.path.join(output_dir, f"{base_name}.pdf")
+
+
+def _clean_markdown_for_bbox(line: str) -> str:
+    """Loại bỏ ký tự định dạng Markdown (#, *, |) để khớp chính xác tọa độ gốc trên trang PDF."""
+    cleaned = re.sub(r"^[#>*\-\s|]+", "", line)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "").strip()
+    return cleaned
+
+
+async def process_upload_job(ctx, doc_id: int, s3_key: str):
     db = SessionLocal()
-    try:
-        doc_record = db.query(Document).filter(Document.id == document_id).first()
-        if not doc_record:
-            logger.error(f"Document ID {document_id} not found.")
-            return
+    doc = db.query(Document).filter(Document.id == doc_id).first()
+    if not doc:
+        db.close()
+        return
 
-        doc_record.status = "PROCESSING"
+    try:
+        doc.status = DocumentStatus.PROCESSING
         db.commit()
 
-        # Trích xuất PDF sang Markdown theo từng trang (giữ nguyên bảng biểu & phân cấp tiêu đề)
-        md_pages = pymupdf4llm.to_markdown(file_path, page_chunks=True)
-        doc_record.page_count = len(md_pages)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_path = os.path.join(tmpdir, os.path.basename(s3_key))
+            minio_obj = get_pdf_stream(s3_key)
+            with open(raw_path, "wb") as f:
+                for chunk in minio_obj.stream(32 * 1024):
+                    f.write(chunk)
 
-        chunk_records = []
-        for page_data in md_pages:
-            page_num = page_data["metadata"]["page"] + 1
-            raw_md = page_data.get("text", "").strip()
-            if not raw_md:
-                continue
+            # Nếu là file .docx -> convert sang .pdf và đẩy bản PDF lên Storage
+            if raw_path.lower().endswith(".docx"):
+                logger.info(f"Converting DOCX to PDF for doc_id={doc_id}...")
+                pdf_path = convert_docx_to_pdf(raw_path, tmpdir)
+                pdf_s3_key = os.path.splitext(s3_key)[0] + ".pdf"
+                with open(pdf_path, "rb") as pf:
+                    upload_pdf_bytes(pdf_s3_key, pf.read())
+                doc.s3_key = pdf_s3_key
+                db.commit()
+            else:
+                pdf_path = raw_path
 
-            splits = _text_splitter.split_text(raw_md)
-            for idx, chunk_text in enumerate(splits):
-                cleaned_chunk = chunk_text.strip()
-                if len(cleaned_chunk) < 20:
+            # Trích xuất Markdown giữ cấu trúc bảng biểu & công thức toán bằng PyMuPDF4LLM
+            md_pages = pymupdf4llm.to_markdown(pdf_path, page_chunks=True)
+            pdf_doc = fitz.open(pdf_path)
+
+            splitter = RecursiveCharacterTextSplitter(
+                chunk_size=800,
+                chunk_overlap=150,
+                separators=["\n## ", "\n### ", "\n\n", "\n", ". ", " ", ""],
+            )
+
+            chunks_to_embed = []
+            for p_data in md_pages:
+                page_idx = p_data["metadata"]["page"]
+                page_num = page_idx + 1
+                if page_idx >= len(pdf_doc):
                     continue
-                chunk_records.append(
-                    {
-                        "page_number": page_num,
-                        "chunk_index": idx,
-                        "content": cleaned_chunk,
-                    }
+
+                page = pdf_doc[page_idx]
+                page_text = p_data.get("text", "").replace("\x00", "").strip()
+                if not page_text:
+                    continue
+
+                crop = page.cropbox
+                page_w = crop.width if crop.width > 0 else page.rect.width
+                page_h = crop.height if crop.height > 0 else page.rect.height
+                offset_x = crop.x0
+                offset_y = crop.y0
+
+                split_texts = splitter.split_text(page_text)
+                for text_piece in split_texts:
+                    clean_piece = text_piece.replace("\x00", "").strip()
+                    if not clean_piece:
+                        continue
+
+                    lines = [
+                        _clean_markdown_for_bbox(ln)
+                        for ln in clean_piece.splitlines()
+                        if len(_clean_markdown_for_bbox(ln)) >= 6
+                    ]
+                    matched_rects = []
+                    for ln in lines[:10]:
+                        found = page.search_for(ln[:80])
+                        if found:
+                            matched_rects.extend(found)
+
+                    if not matched_rects and len(clean_piece) >= 6:
+                        fallback_str = _clean_markdown_for_bbox(clean_piece)[:60]
+                        if len(fallback_str) >= 6:
+                            matched_rects = page.search_for(fallback_str)
+
+                    bbox = {}
+                    if matched_rects:
+                        x0 = min(r.x0 for r in matched_rects) - offset_x
+                        y0 = min(r.y0 for r in matched_rects) - offset_y
+                        x1 = max(r.x1 for r in matched_rects) - offset_x
+                        y1 = max(r.y1 for r in matched_rects) - offset_y
+
+                        bbox = {
+                            "x0": round(max(0.0, x0), 2),
+                            "y0": round(max(0.0, y0), 2),
+                            "x1": round(min(page_w, x1), 2),
+                            "y1": round(min(page_h, y1), 2),
+                            "width": round(page_w, 2),
+                            "height": round(page_h, 2),
+                        }
+
+                    chunks_to_embed.append(
+                        {
+                            "page_number": page_num,
+                            "content": clean_piece,
+                            "bbox": bbox,
+                        }
+                    )
+
+            pdf_doc.close()
+
+            if not chunks_to_embed:
+                raise ValueError(
+                    "Không trích xuất được văn bản từ tài liệu (file có thể là ảnh scan chưa OCR)."
                 )
 
-        if not chunk_records:
-            raise ValueError("Không trích xuất được nội dung văn bản nào từ tài liệu PDF.")
-
-        # Embed theo batch (25 chunks/lần) để tối ưu tốc độ và tránh vượt rate limit
-        batch_size = 25
-        all_vectors = []
-        for i in range(0, len(chunk_records), batch_size):
-            batch_texts = [c["content"] for c in chunk_records[i : i + batch_size]]
-            vectors = _doc_embeddings.embed_documents(batch_texts)
-            all_vectors.extend(vectors)
-
-        # Xóa chunk cũ (nếu re-index) và lưu chunk mới
-        db.query(DocumentChunk).filter(DocumentChunk.document_id == document_id).delete()
-
-        for item, vec in zip(chunk_records, all_vectors):
-            db_chunk = DocumentChunk(
-                document_id=document_id,
-                page_number=item["page_number"],
-                chunk_index=item["chunk_index"],
-                content=item["content"],
-                embedding=vec,
+            embeddings_model = GoogleGenerativeAIEmbeddings(
+                model=EMBEDDING_MODEL,
+                google_api_key=GEMINI_API_KEY,
+                task_type="retrieval_document",
+                output_dimensionality=1024,
             )
-            db.add(db_chunk)
 
-        doc_record.status = "READY"
-        db.commit()
-        logger.info(f"Document {document_id} processed successfully: {len(chunk_records)} chunks.")
+            # Embed theo batch 25 chunks để tránh nghẽn hoặc vượt giới hạn request
+            batch_size = 25
+            all_vectors = []
+            for i in range(0, len(chunks_to_embed), batch_size):
+                batch_texts = [c["content"] for c in chunks_to_embed[i : i + batch_size]]
+                all_vectors.extend(embeddings_model.embed_documents(batch_texts))
+
+            for item, vec in zip(chunks_to_embed, all_vectors):
+                db_chunk = DocumentChunk(
+                    document_id=doc.id,
+                    page_number=item["page_number"],
+                    content=item["content"],
+                    bbox=item["bbox"],
+                    embedding=vec,
+                )
+                db.add(db_chunk)
+
+            doc.status = DocumentStatus.READY
+            doc.error_message = None
+            db.commit()
+            logger.info(
+                f"Document {doc_id} processed successfully ({len(chunks_to_embed)} chunks)."
+            )
 
     except Exception as e:
+        logger.error(f"Failed to process document {doc_id}: {str(e)}")
         db.rollback()
-        logger.error(f"Error processing document {document_id}: {e}", exc_info=True)
-        doc_record = db.query(Document).filter(Document.id == document_id).first()
-        if doc_record:
-            doc_record.status = "FAILED"
+        doc = db.query(Document).filter(Document.id == doc_id).first()
+        if doc:
+            doc.status = DocumentStatus.FAILED
+            doc.error_message = str(e)[:500]
             db.commit()
     finally:
         db.close()
+
+
+class WorkerSettings:
+    functions = [process_upload_job]
+    redis_settings = RedisSettings.from_dsn(REDIS_URL)
