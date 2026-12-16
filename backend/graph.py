@@ -59,10 +59,14 @@ class AgentState(TypedDict):
 
 
 def rewrite_query(state: AgentState) -> Dict[str, Any]:
-    """Viết lại câu hỏi độc lập dựa trên lịch sử hội thoại và nhận diện câu hỏi tóm tắt."""
+    """Viết lại câu hỏi độc lập dựa trên lịch sử hội thoại và nhận diện câu hỏi tóm tắt / định vị trang."""
     query = state["query"]
     history = state.get("chat_history", [])
     rewrite_count = state.get("rewrite_count", 0)
+
+    # Nếu người dùng hỏi đích danh số trang ('trang 2', 'page 5'), giữ nguyên query để retriever lọc theo metadata
+    if re.search(r"(?:trang|page)\s*\d+", query.lower()):
+        return {"standalone_query": query, "is_summary_query": False}
 
     summary_keywords = ["tóm tắt", "tổng quan", "nội dung chính", "toàn bộ tài liệu", "mục lục", "summary", "overview"]
     is_summary = any(kw in query.lower() for kw in summary_keywords)

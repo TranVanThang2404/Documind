@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import logging
 from typing import List, Dict, Any
@@ -37,7 +38,6 @@ _fallback_reranker = ChatGoogleGenerativeAI(
 
 
 def _extract_text(content: Any) -> str:
-    """Chuẩn hóa output từ LangChain AIMessage (xử lý cả string lẫn list of content blocks)."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -52,7 +52,6 @@ def _extract_text(content: Any) -> str:
 
 
 def _invoke_reranker_with_fallback(prompt: str) -> str:
-    """Gọi Reranker model chính, tự động chuyển sang Fallback model nếu gặp lỗi 429/503."""
     try:
         res = _primary_reranker.invoke([HumanMessage(content=prompt)])
         return _extract_text(res.content)
@@ -60,6 +59,14 @@ def _invoke_reranker_with_fallback(prompt: str) -> str:
         logger.warning(f"Primary reranker ({RERANKER_MODEL}) failed: {e}. Switching to {FALLBACK_MODEL}...")
         res = _fallback_reranker.invoke([HumanMessage(content=prompt)])
         return _extract_text(res.content)
+
+
+def _extract_target_page(query: str) -> int | None:
+    """Phát hiện nếu người dùng hỏi đích danh một số trang cụ thể (ví dụ: 'trang 2', 'page 5')."""
+    match = re.search(r"(?:trang|page)\s*(\d+)", query.lower())
+    if match:
+        return int(match.group(1))
+    return None
 
 
 def hybrid_search_and_rerank(
@@ -71,12 +78,35 @@ def hybrid_search_and_rerank(
     rrf_k: int = 60,
 ) -> List[Dict[str, Any]]:
     """
-    Hybrid Search kết hợp:
-    1. Dense Vector Search (pgvector cosine distance)
-    2. Sparse Full-Text Search (PostgreSQL tsvector + ts_rank_cd)
-    3. Reciprocal Rank Fusion (RRF)
-    4. Listwise LLM Reranking (giữ nguyên thứ tự điểm cao nhất để tối ưu MRR@5)
+    Hybrid Search kết hợp Metadata Page-Filtering:
+    1. Nếu query chỉ định số trang ('trang X'), truy xuất trực tiếp toàn bộ chunks của trang đó.
+    2. Ngược lại chạy Dense Vector (pgvector) + Sparse FTS (ts_rank_cd) + RRF + LLM Reranker.
     """
+    target_page = _extract_target_page(query)
+    if target_page is not None:
+        page_rows = db.execute(
+            text("""
+                SELECT id AS chunk_id, content, page_number
+                FROM document_chunks
+                WHERE document_id = :doc_id AND page_number = :page_num
+                ORDER BY id ASC
+                LIMIT :limit_k;
+            """),
+            {"doc_id": document_id, "page_num": target_page, "limit_k": final_k},
+        ).fetchall()
+
+        if page_rows:
+            return [
+                {
+                    "chunk_id": r.chunk_id,
+                    "content": r.content,
+                    "page_number": r.page_number,
+                    "rrf_score": 1.0,
+                    "score": 10.0,
+                }
+                for r in page_rows
+            ]
+
     query_vec = _embeddings_model.embed_query(query)
     vec_str = "[" + ",".join(str(x) for x in query_vec) + "]"
 
@@ -152,7 +182,6 @@ def hybrid_search_and_rerank(
     if len(candidates) == 1:
         return candidates
 
-    # Prompt rút gọn (450 chars/chunk) giúp giảm ~65% độ trễ Reranker
     candidates_text = "\n".join(
         [f"[{i}] (Trang {c['page_number']}): {c['content'][:450]}" for i, c in enumerate(candidates)]
     )
@@ -173,7 +202,6 @@ def hybrid_search_and_rerank(
         for c in candidates:
             c["score"] = c["rrf_score"]
 
-    # Giữ nguyên thứ tự điểm liên quan cao nhất lên đầu (tối ưu MRR@5)
     candidates.sort(key=lambda x: x["score"], reverse=True)
     return candidates[:final_k]
 
