@@ -1,6 +1,8 @@
 import os
+import re
 import json
 import uuid
+import hashlib
 import logging
 from typing import Optional, List
 from contextlib import asynccontextmanager
@@ -40,11 +42,59 @@ logger = logging.getLogger(__name__)
 MAX_FILE_SIZE_MB = 20
 MAX_DOCS_PER_USER = 10
 ALLOWED_EXTENSIONS = (".pdf", ".docx")
+RAG_CACHE_TTL_SECONDS = int(os.getenv("RAG_CACHE_TTL_SECONDS", "86400"))  # 24 giờ
+
+
+def _build_rag_cache_key(user_id: int, doc_ids: List[int], query: str) -> str:
+    """Chuẩn hóa câu hỏi + danh sách tài liệu đã sắp xếp để tạo khóa cache nhất quán."""
+    normalized_q = re.sub(r"\s+", " ", query.strip().lower())
+    sorted_docs = ",".join(str(d) for d in sorted(set(doc_ids)))
+    raw_sig = f"u:{user_id}|docs:{sorted_docs}|q:{normalized_q}"
+    digest = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+    return f"rag_cache:u:{user_id}:{digest}"
+
+
+async def _invalidate_user_rag_cache(redis_pool, user_id: int):
+    """Dọn dẹp toàn bộ cache RAG của user khi danh sách tài liệu thay đổi."""
+    try:
+        cursor = b"0"
+        pattern = f"rag_cache:u:{user_id}:*"
+        while True:
+            cursor, keys = await redis_pool.scan(cursor, match=pattern, count=100)
+            if keys:
+                await redis_pool.delete(*keys)
+            if cursor == 0 or cursor == b"0":
+                break
+    except Exception as e:
+        logger.warning(f"Failed to invalidate RAG cache for user {user_id}: {e}")
+
+
+def _recover_stuck_documents():
+    """Tự động khôi phục các tài liệu bị kẹt PROCESSING nếu Render container bị restart ngang chừng."""
+    db = SessionLocal()
+    try:
+        stuck_docs = (
+            db.query(Document)
+            .filter(Document.status.in_([DocumentStatus.PENDING, DocumentStatus.PROCESSING]))
+            .all()
+        )
+        if stuck_docs:
+            for d in stuck_docs:
+                d.status = DocumentStatus.FAILED
+                d.error_message = "Tiến trình xử lý bị gián đoạn do server khởi động lại. Vui lòng xóa và tải lên lại tài liệu."
+            db.commit()
+            logger.info(f"[Startup Recovery] Reset {len(stuck_docs)} interrupted documents to FAILED.")
+    except Exception as e:
+        logger.error(f"[Startup Recovery] Error: {e}")
+        db.rollback()
+    finally:
+        db.close()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    _recover_stuck_documents()
     ensure_bucket_exists()
     redis_url = os.getenv("REDIS_URL", "redis://redis:6379")
     app.state.redis_pool = await create_pool(RedisSettings.from_dsn(redis_url))
@@ -248,7 +298,7 @@ def get_document_file(
 
 
 @app.delete("/api/documents/{document_id}")
-def delete_document(
+async def delete_document(
     document_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -264,6 +314,7 @@ def delete_document(
     delete_pdf_object(doc.s3_key)
     db.delete(doc)
     db.commit()
+    await _invalidate_user_rag_cache(app.state.redis_pool, current_user.id)
     return {"message": "Deleted"}
 
 
@@ -343,7 +394,7 @@ def delete_conversation(
     return {"message": "Conversation deleted"}
 
 
-# --- SSE CHAT STREAM (SINGLE & MULTI-DOCUMENT) + REDIS ANTI-SPAM LOCK ---
+# --- SSE CHAT STREAM + REDIS RAG CACHE (< 50ms) + ANTI-SPAM LOCK ---
 @app.post("/api/chat/stream")
 async def chat_stream(
     payload: ChatRequest,
@@ -362,7 +413,6 @@ async def chat_stream(
         )
 
     try:
-        # Chuẩn hóa danh sách tài liệu (hỗ trợ cả 1 tài liệu lẫn nhiều tài liệu cùng lúc)
         target_doc_ids = [payload.document_id]
         if payload.document_ids:
             for did in payload.document_ids:
@@ -436,6 +486,7 @@ async def chat_stream(
 
         conv_id = conv.id
         user_id = current_user.id
+        cache_key = _build_rag_cache_key(user_id, target_doc_ids, payload.query)
     except HTTPException:
         raise
     except Exception as e:
@@ -449,6 +500,53 @@ async def chat_stream(
                 "data": json.dumps({"conversation_id": conv_id}),
             }
 
+            # 1. Kiểm tra Redis RAG Cache (< 50ms)
+            cached_raw = await app.state.redis_pool.get(cache_key)
+            if cached_raw:
+                try:
+                    cached_payload = json.loads(
+                        cached_raw.decode("utf-8") if isinstance(cached_raw, bytes) else cached_raw
+                    )
+                    cached_answer = cached_payload.get("answer", "")
+                    cached_citations = cached_payload.get("citations", [])
+
+                    if cached_answer.strip():
+                        logger.info(f"[RAG Cache HIT] key={cache_key}")
+                        yield {
+                            "event": "status",
+                            "data": json.dumps(
+                                {"message": "⚡ Truy xuất tức thì từ bộ nhớ đệm Redis (< 50ms)..."},
+                                ensure_ascii=False,
+                            ),
+                        }
+                        yield {
+                            "event": "token",
+                            "data": json.dumps({"content": cached_answer}, ensure_ascii=False),
+                        }
+
+                        save_db = SessionLocal()
+                        try:
+                            ai_msg = Message(
+                                conversation_id=conv_id,
+                                role="assistant",
+                                content=cached_answer,
+                                citations=cached_citations,
+                            )
+                            save_db.add(ai_msg)
+                            save_db.commit()
+                        finally:
+                            save_db.close()
+
+                        yield {
+                            "event": "citations",
+                            "data": json.dumps({"citations": cached_citations}, ensure_ascii=False),
+                        }
+                        yield {"event": "done", "data": "{}"}
+                        return
+                except Exception as cache_err:
+                    logger.warning(f"[RAG Cache] Parse error, falling back to full pipeline: {cache_err}")
+
+            # 2. Cache MISS -> Chạy đầy đủ LangGraph Agentic RAG
             initial_state = {
                 "document_id": payload.document_id,
                 "document_ids": target_doc_ids,
@@ -531,6 +629,19 @@ async def chat_stream(
                     save_db.commit()
                 finally:
                     save_db.close()
+
+                # Lưu kết quả vào Redis Cache (TTL 24h)
+                try:
+                    await app.state.redis_pool.set(
+                        cache_key,
+                        json.dumps(
+                            {"answer": full_answer, "citations": final_citations},
+                            ensure_ascii=False,
+                        ),
+                        ex=RAG_CACHE_TTL_SECONDS,
+                    )
+                except Exception as save_cache_err:
+                    logger.warning(f"[RAG Cache] Save error: {save_cache_err}")
 
             yield {
                 "event": "citations",
