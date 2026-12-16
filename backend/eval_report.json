@@ -1,0 +1,109 @@
+{
+  "document_id": 10,
+  "filename": "de-on-tap-cuoi-hoc-ki-1-toan-10-nam-2026-2027-truong-thpt-gia-dinh-tp-hcm.pdf",
+  "total_queries": 10,
+  "metrics": {
+    "dense_only_recall@5": 90.0,
+    "hybrid_rerank_recall@5": 90.0,
+    "recall_gain_pct": 0.0,
+    "dense_only_mrr@5": 0.75,
+    "hybrid_rerank_mrr@5": 0.9,
+    "avg_dense_latency_ms": 556.9,
+    "avg_hybrid_rerank_latency_ms": 4578.3,
+    "faithfulness_rate_pct": 80.0,
+    "page_citation_accuracy_pct": 70.0,
+    "avg_e2e_latency_sec": 8.38
+  },
+  "details": [
+    {
+      "question": "Trọng tâm G của tam giác ABC trong Câu 3 có tọa độ là bao nhiêu?",
+      "expected_page": 15,
+      "dense_hit@5": false,
+      "hybrid_rerank_hit@5": false,
+      "faithful": false,
+      "citation_match": false,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, có hai câu hỏi liên quan đến \"Câu 3\" chứa thông tin về tọa độ trọng tâm $G$ của tam giác $ABC$:\n\n1. **Trường hợp 1 (Mã đề số 03):** \n- Đề bài: \"Trong mặt phẳng tọa độ $"
+    },
+    {
+      "question": "Trong mặt phẳng tọa độ Oxy, cho hai điểm A(2; -1) và B(5; 3), tọa độ của vectơ AB là gì?",
+      "expected_page": 14,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Dựa trên tài liệu được cung cấp, dữ kiện của bài toán như sau:\n- \"Trong mặt phẳng tọa độOxy, cho hai điểm A(2; −1) và B(5; 3). Tọa độcủa vectơ −→ AB là\" [Trang \n14]\n- Các đáp án được đưa ra:\n  A. (3; "
+    },
+    {
+      "question": "Hoành độ a của điểm M(a; 0) thuộc trục Ox sao cho biểu thức độ dài vectơ MA cộng 2 lần vectơ MB đạt giá trị nhỏ nhất là bao nhiêu?",
+      "expected_page": 12,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, hoành độ $a$ của điểm $M(a; 0)$ thuộc trục $Ox$ sao cho biểu thức $\\lvert\\lvert\\lvert \\overrightarrow{MA} + 2\\overrightarrow{MB} \\rvert\\rvert\\rvert$ đạt giá trị nhỏ nhấ"
+    },
+    {
+      "question": "Đề ôn tập kiểm tra cuối học kì I môn Toán lớp 10 năm học 2026 - 2027 của trường THPT Gia Định gồm những gì?",
+      "expected_page": 1,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": false,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, đề ôn tập kiểm tra cuối học kì I môn Toán khối 10 năm học 2026 – 2027 của trường THPT Gia Định bao gồm các mã đề và nội dung trắc nghiệm sau:\n\n* **Thông tin chung:** Đề"
+    },
+    {
+      "question": "Trong mặt phẳng tọa độ Oxy, cho tam giác ABC có A(2; 1), B(-2; 3) và C(7; 6). Gọi K(xK; yK) là chân đường cao kẻ từ đỉnh A, tính giá trị của biểu thức xK + yK bằng bao nhiêu?",
+      "expected_page": 13,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": false,
+      "answer_preview": "Dựa trên tài liệu được cung cấp, dưới đây là thông tin và các bước giải cho bài toán:\n\n**Trích dẫn đề bài và dữ kiện từ ngữ cảnh:**\n- \"Trong mặt phẳng tọa độ Oxy, cho tam giác ABC có $A(2; 1)$, $B(-2;"
+    },
+    {
+      "question": "Đề ôn tập học kì I môn Toán lớp 10 năm học 2026-2027 của trường THPT Gia Định mã đề số 02 có thời gian làm bài bao lâu?",
+      "expected_page": 5,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Thời gian làm bài của đề ôn tập học kì I môn Toán lớp 10 năm học 2026–2027 của trường THPT Gia Định mã đề số 02 là **90 phút** [Trang 5]."
+    },
+    {
+      "question": "Cho tam giác ABC có G là trọng tâm và M là trung điểm của BC, khẳng định nào về vectơ AG và AM là đúng?",
+      "expected_page": 8,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, câu hỏi về tam giác $ABC$ có $G$ là trọng tâm và $M$ là trung điểm của $BC$ được thể hiện như sau:\n\nĐề bài: \"Cho tam giác ABC có G là trọng tâm, M là trung điểm của BC "
+    },
+    {
+      "question": "Đề ôn tập học kì \n1 môn Toán khối 10 năm học 2026-2027 của trường THPT Gia Định mã đề số 04 gồm mấy câu hỏi trắc nghiệm?",
+      "expected_page": 11,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, đề ôn tập học kì I môn Toán khối 10 năm học 2026–2027 của trường THPT Gia Định mã đề số 04 có phần trắc nghiệm từ câu 1 đến câu 12 (tức là gồm **12 câu hỏi trắc nghiệm*"
+    },
+    {
+      "question": "Làm thế nào để tính phương sai của mẫu số liệu điểm kiểm tra môn Toán trong bảng gồm 20 học sinh?",
+      "expected_page": 16,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": true,
+      "citation_match": true,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, để tính phương sai của mẫu số liệu điểm kiểm tra môn Toán của 20 học sinh, dữ liệu đầu vào từ bảng tần số được cho như sau:\n\n* Điểm: $5, 6, 7, 8, 9$ [Trang 16]\n* Tần số"
+    },
+    {
+      "question": "Trong mặt phẳng tọa độ Oxy, cho tam giác ABC có A(1; 1), B(7; 1), C(4; 5), tọa độ trọng tâm của tam giác ABC là gì?",
+      "expected_page": 9,
+      "dense_hit@5": true,
+      "hybrid_rerank_hit@5": true,
+      "faithful": false,
+      "citation_match": true,
+      "answer_preview": "Dựa vào tài liệu được cung cấp, dữ kiện bài toán được trích dẫn như sau:\n\"Trong mặt phẳng tọa độ Oxy, cho tam giác ABC có $A(1; 1)$, $B(7; 1)$, $C(4; 5)$.\" [Trang 9]\n\nÝ a) của Câu 3 nêu rõ: \n\"Trọng tâ"
+    }
+  ]
+}

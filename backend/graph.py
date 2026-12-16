@@ -1,396 +1,235 @@
 import os
+import re
 import logging
-from typing import TypedDict, List, Dict, Any
-from langgraph.graph import StateGraph, END
+from typing import List, Dict, Any, TypedDict
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
-from ddgs import DDGS
+from langchain_community.tools import DuckDuckGoSearchResults
+from langgraph.graph import StateGraph, END
 
-from retriever import hybrid_search_and_rerank, get_all_chunks_ordered
 from database import SessionLocal
+from retriever import hybrid_search_and_rerank, get_document_overview_chunks, _extract_text
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 MAIN_MODEL = os.getenv("MAIN_MODEL", "gemini-3.5-flash-lite")
-FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-2.5-flash")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.5-flash")
 
 _primary_llm = ChatGoogleGenerativeAI(
     model=MAIN_MODEL,
-    google_api_key=GEMINI_API_KEY,
+    api_key=GEMINI_API_KEY,
     temperature=0.1,
-    max_retries=2,
+    max_retries=4,
 )
 
 _fallback_llm = ChatGoogleGenerativeAI(
     model=FALLBACK_MODEL,
-    google_api_key=GEMINI_API_KEY,
+    api_key=GEMINI_API_KEY,
     temperature=0.1,
-    max_retries=2,
+    max_retries=3,
 )
 
-# Tự động retry khi gặp 503/429 và chuyển sang FALLBACK_MODEL nếu model chính quá tải
-llm = _primary_llm.with_fallbacks([_fallback_llm])
+_web_search_tool = DuckDuckGoSearchResults(num_results=4)
 
 
-def _extract_text(content: Any) -> str:
-    """Chuẩn hóa response.content (có thể là str hoặc list block của Gemini 3) thành str thuần."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict) and item.get("type") == "text":
-                parts.append(str(item.get("text", "")))
-        return "".join(parts)
-    return str(content) if content is not None else ""
+def _invoke_llm_with_fallback(messages: List[Any]) -> str:
+    """Gọi LLM chính, tự động chuyển sang Fallback model nếu gặp lỗi quá tải 429/503."""
+    try:
+        res = _primary_llm.invoke(messages)
+        return _extract_text(res.content)
+    except Exception as e:
+        logger.warning(f"Primary LLM ({MAIN_MODEL}) failed: {e}. Switching to {FALLBACK_MODEL}...")
+        res = _fallback_llm.invoke(messages)
+        return _extract_text(res.content)
 
 
-def _is_document_positional_query(query: str) -> bool:
-    """Kiểm tra xem câu hỏi có đang trỏ tới số câu, bài, phần, trang cụ thể trong tài liệu hay không."""
-    q_lower = query.lower()
-    doc_ref_keywords = [
-        "câu ",
-        "bài ",
-        "phần ",
-        "trang ",
-        "mục ",
-        "chương ",
-        "đáp án",
-        "tài liệu",
-        "đề ",
-    ]
-    return any(kw in q_lower for kw in doc_ref_keywords)
-
-
-class GraphState(TypedDict):
+class AgentState(TypedDict):
     document_id: int
     query: str
     standalone_query: str
     chat_history: List[Dict[str, str]]
     is_summary_query: bool
     documents: List[Dict[str, Any]]
-    web_results: List[Dict[str, str]]
+    web_results: List[Dict[str, Any]]
     used_web_search: bool
     rewrite_count: int
     answer: str
     citations: List[Dict[str, Any]]
 
 
-def contextualize_node(state: GraphState) -> Dict[str, Any]:
-    query = state["query"].strip()
+def rewrite_query(state: AgentState) -> Dict[str, Any]:
+    """Viết lại câu hỏi độc lập dựa trên lịch sử hội thoại và nhận diện câu hỏi tóm tắt."""
+    query = state["query"]
     history = state.get("chat_history", [])
+    rewrite_count = state.get("rewrite_count", 0)
 
-    summary_keywords = [
-        "tóm tắt",
-        "tổng quan",
-        "nội dung chính",
-        "toàn bộ tài liệu",
-        "summarize",
-        "overview",
-        "summary",
-    ]
+    summary_keywords = ["tóm tắt", "tổng quan", "nội dung chính", "toàn bộ tài liệu", "mục lục", "summary", "overview"]
     is_summary = any(kw in query.lower() for kw in summary_keywords)
 
-    if not history or is_summary:
-        return {
-            "standalone_query": query,
-            "is_summary_query": is_summary,
-        }
+    if not history and rewrite_count == 0:
+        return {"standalone_query": query, "is_summary_query": is_summary}
 
-    history_text = "\n".join(
-        [f"{m['role']}: {str(m['content'])[:300]}" for m in history[-4:]]
-    )
+    history_str = "\n".join([f"{m['role']}: {m['content']}" for m in history[-4:]])
     prompt = (
-        "Dựa vào lịch sử hội thoại sau, hãy viết lại câu hỏi mới nhất thành một câu hỏi độc lập, "
-        "rõ nghĩa để tìm kiếm thông tin. Chỉ trả về câu hỏi đã viết lại, không giải thích.\n\n"
-        f"Lịch sử:\n{history_text}\n\nCâu hỏi mới: {query}"
+        "Dựa vào lịch sử hội thoại dưới đây, hãy viết lại câu hỏi mới nhất thành một câu hỏi tìm kiếm độc lập, "
+        "rõ nghĩa và đầy đủ từ khóa chuyên môn để truy xuất tài liệu. Chỉ trả về câu hỏi đã viết lại.\n\n"
+        f"Lịch sử hội thoại:\n{history_str}\n\n"
+        f"Câu hỏi gốc: {query}"
     )
-    try:
-        res = llm.invoke([HumanMessage(content=prompt)])
-        rewritten = _extract_text(res.content).strip() or query
-    except Exception:
-        rewritten = query
-
+    standalone = _invoke_llm_with_fallback([HumanMessage(content=prompt)]).strip()
     return {
-        "standalone_query": rewritten,
+        "standalone_query": standalone or query,
         "is_summary_query": is_summary,
     }
 
 
-def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
-    db = SessionLocal()
-    is_positional = _is_document_positional_query(
-        state["standalone_query"]
-    ) or _is_document_positional_query(state["query"])
-
-    try:
-        try:
-            docs = hybrid_search_and_rerank(
-                db=db,
-                document_id=state["document_id"],
-                query=state["standalone_query"],
-                candidate_k=12,
-                final_k=6,
-            )
-        except TypeError:
-            docs = hybrid_search_and_rerank(
-                document_id=state["document_id"],
-                query=state["standalone_query"],
-            )
-
-        top_docs = docs[:6]
-
-        # Nếu hỏi theo vị trí ("câu 2 phần 1", "bài 3"...) -> bổ sung thêm các chunk đầu tài liệu để không bỏ sót
-        if is_positional:
-            ordered_chunks = get_all_chunks_ordered(
-                db=db, document_id=state["document_id"]
-            )
-            existing_ids = {d["chunk_id"] for d in top_docs}
-            for c in ordered_chunks[:10]:
-                if c["chunk_id"] not in existing_ids:
-                    top_docs.append(
-                        {
-                            "chunk_id": c["chunk_id"],
-                            "page_number": c["page_number"],
-                            "content": c["content"],
-                            "bbox": c.get("bbox") or {},
-                            "score": 0.8,
-                        }
-                    )
-            top_docs.sort(key=lambda x: (x["page_number"], x["chunk_id"]))
-            return {
-                "documents": top_docs[:12],
-                "used_web_search": False,
-                "web_results": [],
-            }
-    finally:
-        db.close()
-
-    if not top_docs:
-        return {"documents": [], "used_web_search": False, "web_results": []}
-
-    preview = "\n---\n".join(
-        [f"[Trang {d['page_number']}]: {d['content'][:400]}" for d in top_docs]
-    )
-    grade_prompt = (
-        "Bạn là bộ lọc kiểm tra độ liên quan. Hãy xem các đoạn trích từ tài liệu dưới đây có chứa thông tin "
-        "để trả lời trực tiếp hoặc liên quan đến câu hỏi của người dùng hay không.\n"
-        "Chỉ trả lời đúng 1 từ: YES hoặc NO.\n\n"
-        f"Câu hỏi: {state['standalone_query']}\n\n"
-        f"Đoạn trích tài liệu:\n{preview}"
-    )
-    try:
-        grade_res = llm.invoke([HumanMessage(content=grade_prompt)])
-        is_relevant = "YES" in _extract_text(grade_res.content).strip().upper()
-    except Exception:
-        is_relevant = True
-
-    return {
-        "documents": top_docs if is_relevant else [],
-        "used_web_search": False,
-        "web_results": [],
-    }
-
-
-def rewrite_query_node(state: GraphState) -> Dict[str, Any]:
-    count = state.get("rewrite_count", 0) + 1
-    prompt = (
-        "Câu hỏi tìm kiếm trong tài liệu chưa trả về kết quả tốt. "
-        "Hãy trích xuất các từ khóa cốt lõi và viết lại câu hỏi ngắn gọn, sát nghĩa hơn. "
-        "Chỉ trả về câu hỏi mới.\n\n"
-        f"Câu hỏi gốc: {state['standalone_query']}"
-    )
-    try:
-        res = llm.invoke([HumanMessage(content=prompt)])
-        new_q = _extract_text(res.content).strip() or state["standalone_query"]
-    except Exception:
-        new_q = state["standalone_query"]
-
-    return {
-        "standalone_query": new_q,
-        "rewrite_count": count,
-    }
-
-
-def web_search_node(state: GraphState) -> Dict[str, Any]:
-    """Tự động tìm kiếm trên Internet (DuckDuckGo) khi tài liệu không có thông tin."""
-    query = state["standalone_query"]
-    logger.info(f"Document lacked context. Triggering Web Search for: {query}")
-    results = []
-    try:
-        raw_hits = list(DDGS().text(query, max_results=4))
-        for idx, item in enumerate(raw_hits, start=1):
-            results.append(
-                {
-                    "index": idx,
-                    "title": item.get("title", "Nguồn Internet"),
-                    "url": item.get("href", ""),
-                    "snippet": item.get("body", ""),
-                }
-            )
-    except Exception as e:
-        logger.error(f"Web search failed: {str(e)}")
-
-    return {
-        "web_results": results,
-        "used_web_search": True,
-    }
-
-
-def summarize_map_reduce_node(state: GraphState) -> Dict[str, Any]:
+def retrieve(state: AgentState) -> Dict[str, Any]:
+    """Truy xuất ngữ cảnh từ PostgreSQL + pgvector + Reranker."""
     db = SessionLocal()
     try:
-        chunks = get_all_chunks_ordered(db=db, document_id=state["document_id"])
-        docs = [
-            {
-                "chunk_id": c.get("chunk_id") or c.get("id"),
-                "page_number": c.get("page_number", 1),
-                "content": c.get("content", ""),
-                "bbox": c.get("bbox") or {},
-                "score": 1.0,
-            }
-            for c in chunks[:24]
-        ]
+        doc_id = state["document_id"]
+        if state.get("is_summary_query"):
+            docs = get_document_overview_chunks(db, doc_id, max_chunks=12)
+        else:
+            docs = hybrid_search_and_rerank(db, doc_id, state["standalone_query"], candidate_k=8, final_k=5)
         return {"documents": docs}
     finally:
         db.close()
 
 
-def generate_node(state: GraphState) -> Dict[str, Any]:
+def grade_documents(state: AgentState) -> str:
+    """Đánh giá chất lượng tài liệu truy xuất để quyết định Generate, Rewrite hay Web Search."""
+    docs = state.get("documents", [])
+    if state.get("is_summary_query") and docs:
+        return "generate"
+
+    if not docs:
+        return "web_search" if state.get("rewrite_count", 0) >= 1 else "transform_query"
+
+    top_score = max(d.get("score", 0.0) for d in docs)
+    # Điểm reranker >= 4.0 (hoặc RRF score > 0 nếu fallback) là đủ thông tin trả lời
+    if top_score >= 4.0 or (0 < top_score < 1.0):
+        return "generate"
+
+    if state.get("rewrite_count", 0) < 1:
+        return "transform_query"
+    return "web_search"
+
+
+def transform_query(state: AgentState) -> Dict[str, Any]:
+    """Mở rộng từ khóa tìm kiếm nếu lần truy xuất đầu chưa đạt ngưỡng liên quan."""
+    q = state["standalone_query"]
+    prompt = (
+        "Câu truy vấn sau chưa tìm được đoạn văn bản khớp chính xác trong tài liệu. "
+        "Hãy viết lại câu truy vấn bằng cách giữ nguyên các ký hiệu toán học/thuật ngữ và bổ sung từ đồng nghĩa liên quan. "
+        "Chỉ trả về câu truy vấn mới:\n"
+        f"{q}"
+    )
+    new_q = _invoke_llm_with_fallback([HumanMessage(content=prompt)]).strip()
+    return {
+        "standalone_query": new_q or q,
+        "rewrite_count": state.get("rewrite_count", 0) + 1,
+    }
+
+
+def web_search(state: AgentState) -> Dict[str, Any]:
+    """Fallback tìm kiếm ngoài Internet khi tài liệu không chứa thông tin."""
+    try:
+        raw = _web_search_tool.invoke(state["standalone_query"])
+        return {
+            "web_results": [{"content": str(raw), "source": "Web Search"}],
+            "used_web_search": True,
+        }
+    except Exception as e:
+        logger.warning(f"Web search fallback failed: {e}")
+        return {"web_results": [], "used_web_search": False}
+
+
+def generate(state: AgentState) -> Dict[str, Any]:
+    """Tổng hợp câu trả lời bám sát ngữ cảnh, bắt buộc gắn trích dẫn [Trang X] chính xác."""
     docs = state.get("documents", [])
     web_results = state.get("web_results", [])
-    used_web = state.get("used_web_search", False)
+    query = state["query"]
 
-    citations = []
+    context_blocks = []
+    for d in docs:
+        context_blocks.append(f"--- NGUỒN [Trang {d['page_number']}] ---\n{d['content']}")
 
-    if docs and not used_web:
-        context_blocks = []
-        for d in docs:
-            page_num = d["page_number"]
-            context_blocks.append(f"[Trang {page_num}]: {d['content']}")
-            citations.append(
-                {
-                    "chunk_id": d["chunk_id"],
-                    "page_number": page_num,
-                    "bbox": d.get("bbox", {}),
-                    "text_snippet": d["content"][:220],
-                    "source_type": "document",
-                }
-            )
+    for w in web_results:
+        context_blocks.append(f"--- NGUỒN [Web Search] ---\n{w['content']}")
 
-        context_str = "\n\n".join(context_blocks)
-        system_prompt = (
-            "Bạn là trợ lý phân tích tài liệu DocuMind AI. Hãy trả lời câu hỏi dựa trên ngữ cảnh tài liệu được cung cấp.\n"
-            "Quy tắc bắt buộc:\n"
-            "1. Trả lời bằng tiếng Việt rõ ràng, mạch lạc, định dạng Markdown dễ đọc (dùng LaTeX $...$ cho công thức toán nếu có).\n"
-            "2. Nếu người dùng hỏi đáp án hoặc lời giải cho một câu hỏi trắc nghiệm/tự luận trong tài liệu, hãy trích lại ngắn gọn đề bài của câu đó, giải thích từng bước và chốt đáp án chính xác.\n"
-            "3. Mọi thông tin lấy từ tài liệu PHẢI gắn trích dẫn ngay cuối câu theo đúng cú pháp [Trang X] (ví dụ: [Trang 1]).\n"
-            "4. Không tự ý bịa đặt thông tin không có trong ngữ cảnh."
-        )
-        user_prompt = f"Ngữ cảnh tài liệu:\n{context_str}\n\nCâu hỏi: {state['query']}"
+    full_context = "\n\n".join(context_blocks) if context_blocks else "Không có ngữ cảnh."
 
-    elif web_results:
-        web_blocks = []
-        for w in web_results:
-            web_blocks.append(
-                f"[Web {w['index']} - {w['title']}]({w['url']}): {w['snippet']}"
-            )
-            citations.append(
-                {
-                    "chunk_id": 900000 + w["index"],
-                    "page_number": 0,
-                    "bbox": {},
-                    "text_snippet": f"{w['title']} — {w['snippet'][:180]}",
-                    "source_type": "web",
-                    "url": w["url"],
-                    "title": w["title"],
-                }
-            )
+    system_prompt = (
+        "Bạn là trợ lý phân tích tài liệu chính xác cao của DocuMind AI.\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "1. Chỉ sử dụng dữ kiện, số liệu, công thức và đề bài có trong NGỮ CẢNH được cung cấp. Tuyệt đối không bịa đặt thông tin ngoài tài liệu.\n"
+        "2. BẮT BUỘC gắn trích dẫn nguồn theo đúng định dạng `[Trang X]` ngay cuối mỗi ý chính, mỗi bước trích xuất dữ liệu hoặc kết luận (ví dụ: `... [Trang 3].`).\n"
+        "3. Với bài toán hoặc câu hỏi tính toán: trích dẫn nguyên văn đề bài/dữ kiện từ ngữ cảnh kèm `[Trang X]`, sau đó trình bày các bước tính toán ngắn gọn, chính xác và chốt đáp án cuối cùng kèm `[Trang X]`.\n"
+        "4. Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ tài liệu không đề cập."
+    )
 
-        web_str = "\n\n".join(web_blocks)
-        system_prompt = (
-            "Tài liệu người dùng tải lên không chứa thông tin cho câu hỏi này, nên hệ thống đã tự động tìm kiếm bổ sung từ Internet.\n"
-            "Quy tắc trả lời:\n"
-            "1. Mở đầu bằng một dòng thông báo ngắn: _Thông tin này không có trong tài liệu của bạn, dưới đây là kết quả tổng hợp từ Internet:_\n"
-            "2. Trả lời chính xác, súc tích bằng tiếng Việt dựa trên các kết quả tìm kiếm bên dưới.\n"
-            "3. Gắn trích dẫn dạng [Web 1], [Web 2]... tương ứng với nguồn đã dùng."
-        )
-        user_prompt = f"Kết quả tìm kiếm Internet:\n{web_str}\n\nCâu hỏi: {state['query']}"
+    user_prompt = (
+        f"NGỮ CẢNH TÀI LIỆU:\n{full_context}\n\n"
+        f"CÂU HỎI CỦA NGƯỜI DÙNG: {query}\n\n"
+        "Hãy trả lời rõ ràng, chính xác bằng tiếng Việt và đảm bảo mọi thông tin trích từ tài liệu đều có gắn `[Trang X]`:"
+    )
 
-    else:
-        system_prompt = "Bạn là trợ lý DocuMind AI."
-        user_prompt = (
-            f"Hãy thông báo lịch sự bằng tiếng Việt rằng không tìm thấy nội dung tương ứng với câu hỏi '{state['query']}' "
-            "trong tài liệu hiện tại (có thể do tài liệu chưa được trích xuất văn bản hoặc câu hỏi nằm ngoài phạm vi tài liệu)."
-        )
-
-    response = llm.invoke(
+    answer = _invoke_llm_with_fallback(
         [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt),
         ]
     )
 
+    # Trích xuất danh sách citations phục vụ PDF Highlighter trên Frontend
+    cited_pages = set(int(p) for p in re.findall(r"\[Trang\s*(\d+)\]", answer))
+    citations = []
+    for d in docs:
+        if not cited_pages or d["page_number"] in cited_pages:
+            citations.append(
+                {
+                    "chunk_id": d["chunk_id"],
+                    "page_number": d["page_number"],
+                    "snippet": d["content"][:220],
+                    "score": round(float(d.get("score", 0.0)), 3),
+                }
+            )
+
     return {
-        "answer": _extract_text(response.content),
-        "citations": citations,
+        "answer": answer,
+        "citations": citations[:5],
     }
 
 
-def route_after_contextualize(state: GraphState) -> str:
-    if state.get("is_summary_query"):
-        return "summarize_map_reduce"
-    return "retrieve_and_rerank"
+def build_rag_graph():
+    workflow = StateGraph(AgentState)
+
+    workflow.add_node("rewrite_query", rewrite_query)
+    workflow.add_node("retrieve", retrieve)
+    workflow.add_node("transform_query", transform_query)
+    workflow.add_node("web_search", web_search)
+    workflow.add_node("generate", generate)
+
+    workflow.set_entry_point("rewrite_query")
+    workflow.add_edge("rewrite_query", "retrieve")
+
+    workflow.add_conditional_edges(
+        "retrieve",
+        grade_documents,
+        {
+            "generate": "generate",
+            "transform_query": "transform_query",
+            "web_search": "web_search",
+        },
+    )
+
+    workflow.add_edge("transform_query", "retrieve")
+    workflow.add_edge("web_search", "generate")
+    workflow.add_edge("generate", END)
+
+    return workflow.compile()
 
 
-def route_after_retrieve(state: GraphState) -> str:
-    docs = state.get("documents", [])
-    if len(docs) > 0:
-        return "generate"
-    if state.get("rewrite_count", 0) < 1:
-        return "rewrite_query"
-    if _is_document_positional_query(state["query"]):
-        return "generate"
-    return "web_search"
-
-
-workflow = StateGraph(GraphState)
-
-workflow.add_node("contextualize", contextualize_node)
-workflow.add_node("retrieve_and_rerank", retrieve_and_rerank_node)
-workflow.add_node("rewrite_query", rewrite_query_node)
-workflow.add_node("web_search", web_search_node)
-workflow.add_node("summarize_map_reduce", summarize_map_reduce_node)
-workflow.add_node("generate", generate_node)
-
-workflow.set_entry_point("contextualize")
-
-workflow.add_conditional_edges(
-    "contextualize",
-    route_after_contextualize,
-    {
-        "summarize_map_reduce": "summarize_map_reduce",
-        "retrieve_and_rerank": "retrieve_and_rerank",
-    },
-)
-
-workflow.add_conditional_edges(
-    "retrieve_and_rerank",
-    route_after_retrieve,
-    {
-        "generate": "generate",
-        "rewrite_query": "rewrite_query",
-        "web_search": "web_search",
-    },
-)
-
-workflow.add_edge("rewrite_query", "retrieve_and_rerank")
-workflow.add_edge("web_search", "generate")
-workflow.add_edge("summarize_map_reduce", "generate")
-workflow.add_edge("generate", END)
-
-rag_graph = workflow.compile()
+rag_graph = build_rag_graph()
