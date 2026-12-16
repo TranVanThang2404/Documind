@@ -37,6 +37,23 @@ def _extract_text(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
+def _is_document_positional_query(query: str) -> bool:
+    """Kiểm tra xem câu hỏi có đang trỏ tới số câu, bài, phần, trang cụ thể trong tài liệu hay không."""
+    q_lower = query.lower()
+    doc_ref_keywords = [
+        "câu ",
+        "bài ",
+        "phần ",
+        "trang ",
+        "mục ",
+        "chương ",
+        "đáp án",
+        "tài liệu",
+        "đề ",
+    ]
+    return any(kw in q_lower for kw in doc_ref_keywords)
+
+
 class GraphState(TypedDict):
     document_id: int
     query: str
@@ -94,26 +111,53 @@ def contextualize_node(state: GraphState) -> Dict[str, Any]:
 
 def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
     db = SessionLocal()
+    is_positional = _is_document_positional_query(state["standalone_query"]) or _is_document_positional_query(state["query"])
+
     try:
         try:
             docs = hybrid_search_and_rerank(
                 db=db,
                 document_id=state["document_id"],
                 query=state["standalone_query"],
+                candidate_k=12,
+                final_k=6,
             )
         except TypeError:
             docs = hybrid_search_and_rerank(
                 document_id=state["document_id"],
                 query=state["standalone_query"],
             )
+
+        top_docs = docs[:6]
+
+        # Nếu hỏi theo vị trí ("câu 2 phần 1", "bài 3"...) -> bổ sung thêm các chunk đầu tài liệu để không bỏ sót
+        if is_positional:
+            ordered_chunks = get_all_chunks_ordered(db=db, document_id=state["document_id"])
+            existing_ids = {d["chunk_id"] for d in top_docs}
+            for c in ordered_chunks[:10]:
+                if c["chunk_id"] not in existing_ids:
+                    top_docs.append(
+                        {
+                            "chunk_id": c["chunk_id"],
+                            "page_number": c["page_number"],
+                            "content": c["content"],
+                            "bbox": c.get("bbox") or {},
+                            "score": 0.8,
+                        }
+                    )
+            top_docs.sort(key=lambda x: (x["page_number"], x["chunk_id"]))
+            return {
+                "documents": top_docs[:12],
+                "used_web_search": False,
+                "web_results": [],
+            }
     finally:
         db.close()
 
-    top_docs = docs[:4]
     if not top_docs:
         return {"documents": [], "used_web_search": False, "web_results": []}
 
-    preview = "\n---\n".join([d["content"][:300] for d in top_docs])
+    preview = "\n---\n".join([f"[Trang {d['page_number']}]: {d['content'][:400]}" for d in top_docs])
     grade_prompt = (
         "Bạn là bộ lọc kiểm tra độ liên quan. Hãy xem các đoạn trích từ tài liệu dưới đây có chứa thông tin "
         "để trả lời trực tiếp hoặc liên quan đến câu hỏi của người dùng hay không.\n"
@@ -125,7 +169,7 @@ def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
         grade_res = llm.invoke([HumanMessage(content=grade_prompt)])
         is_relevant = "YES" in _extract_text(grade_res.content).strip().upper()
     except Exception:
-        is_relevant = False
+        is_relevant = True
 
     return {
         "documents": top_docs if is_relevant else [],
@@ -224,9 +268,10 @@ def generate_node(state: GraphState) -> Dict[str, Any]:
         system_prompt = (
             "Bạn là trợ lý phân tích tài liệu DocuMind AI. Hãy trả lời câu hỏi dựa trên ngữ cảnh tài liệu được cung cấp.\n"
             "Quy tắc bắt buộc:\n"
-            "1. Trả lời bằng tiếng Việt rõ ràng, mạch lạc, định dạng Markdown dễ đọc.\n"
-            "2. Mọi thông tin lấy từ tài liệu PHẢI gắn trích dẫn ngay cuối câu theo đúng cú pháp [Trang X] (ví dụ: [Trang 1]).\n"
-            "3. Không tự ý bịa đặt thông tin không có trong ngữ cảnh."
+            "1. Trả lời bằng tiếng Việt rõ ràng, mạch lạc, định dạng Markdown dễ đọc (dùng LaTeX $...$ cho công thức toán nếu có).\n"
+            "2. Nếu người dùng hỏi đáp án hoặc lời giải cho một câu hỏi trắc nghiệm/tự luận trong tài liệu, hãy trích lại ngắn gọn đề bài của câu đó, giải thích từng bước và chốt đáp án chính xác.\n"
+            "3. Mọi thông tin lấy từ tài liệu PHẢI gắn trích dẫn ngay cuối câu theo đúng cú pháp [Trang X] (ví dụ: [Trang 1]).\n"
+            "4. Không tự ý bịa đặt thông tin không có trong ngữ cảnh."
         )
         user_prompt = f"Ngữ cảnh tài liệu:\n{context_str}\n\nCâu hỏi: {state['query']}"
 
@@ -261,8 +306,8 @@ def generate_node(state: GraphState) -> Dict[str, Any]:
     else:
         system_prompt = "Bạn là trợ lý DocuMind AI."
         user_prompt = (
-            f"Hãy thông báo lịch sự bằng tiếng Việt rằng không tìm thấy thông tin cho câu hỏi '{state['query']}' "
-            "cả trong tài liệu lẫn trên Internet."
+            f"Hãy thông báo lịch sự bằng tiếng Việt rằng không tìm thấy nội dung tương ứng với câu hỏi '{state['query']}' "
+            "trong tài liệu hiện tại (có thể do tài liệu chưa được trích xuất văn bản hoặc câu hỏi nằm ngoài phạm vi tài liệu)."
         )
 
     response = llm.invoke(
@@ -290,6 +335,8 @@ def route_after_retrieve(state: GraphState) -> str:
         return "generate"
     if state.get("rewrite_count", 0) < 1:
         return "rewrite_query"
+    if _is_document_positional_query(state["query"]):
+        return "generate"
     return "web_search"
 
 
