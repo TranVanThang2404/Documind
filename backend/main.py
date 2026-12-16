@@ -15,7 +15,7 @@ from arq.connections import RedisSettings
 from sse_starlette.sse import EventSourceResponse
 import jwt
 
-from graph import rag_graph
+from graph import rag_graph, _extract_text
 from database import SessionLocal, engine
 from models import Document, DocumentStatus, User, Conversation, Message, Base
 from auth import (
@@ -475,21 +475,23 @@ async def chat_stream(
 
                 elif kind == "on_chat_model_stream" and node_name == "generate":
                     chunk = event["data"].get("chunk")
-                    if chunk and getattr(chunk, "content", ""):
-                        streamed_any_token = True
-                        full_answer += chunk.content
-                        yield {
-                            "event": "token",
-                            "data": json.dumps(
-                                {"content": chunk.content}, ensure_ascii=False
-                            ),
-                        }
+                    if chunk:
+                        token_text = _extract_text(getattr(chunk, "content", ""))
+                        if token_text:
+                            streamed_any_token = True
+                            full_answer += token_text
+                            yield {
+                                "event": "token",
+                                "data": json.dumps(
+                                    {"content": token_text}, ensure_ascii=False
+                                ),
+                            }
 
                 elif kind == "on_chain_end" and event.get("name") == "generate":
                     output = event["data"].get("output") or {}
                     final_citations = output.get("citations", [])
                     if not streamed_any_token and output.get("answer"):
-                        full_answer = output["answer"]
+                        full_answer = _extract_text(output["answer"])
                         yield {
                             "event": "token",
                             "data": json.dumps(

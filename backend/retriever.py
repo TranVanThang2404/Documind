@@ -27,6 +27,21 @@ _reranker_llm = ChatGoogleGenerativeAI(
 )
 
 
+def _extract_text(content: Any) -> str:
+    """Chuẩn hóa response.content (str hoặc list block của Gemini 3) thành str thuần."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+        return "".join(parts)
+    return str(content) if content is not None else ""
+
+
 def rerank_candidates_batch(query: str, rows: list) -> List[float]:
     """Chấm điểm mức độ liên quan của toàn bộ candidate chunks trong 1 lần gọi Gemini API."""
     if not rows:
@@ -46,7 +61,7 @@ def rerank_candidates_batch(query: str, rows: list) -> List[float]:
 
     try:
         res = _reranker_llm.invoke([HumanMessage(content=prompt)])
-        raw = res.content.strip().replace("```json", "").replace("```", "").strip()
+        raw = _extract_text(res.content).strip().replace("```json", "").replace("```", "").strip()
         scores = json.loads(raw)
         if isinstance(scores, list) and len(scores) == len(rows):
             return [max(0.0, min(1.0, float(s))) for s in scores]
