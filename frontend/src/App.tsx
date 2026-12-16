@@ -27,6 +27,9 @@ import {
   Check,
   Download,
   Globe,
+  Layers,
+  CheckSquare,
+  Square,
 } from 'lucide-react';
 import { PdfHighlightViewer, BBoxData } from './PdfHighlightViewer';
 
@@ -54,9 +57,12 @@ interface ConversationItem {
 
 interface Citation {
   chunk_id: number;
+  document_id?: number;
+  document_title?: string;
   page_number: number;
-  bbox: BBoxData;
-  text_snippet: string;
+  bbox?: BBoxData;
+  text_snippet?: string;
+  snippet?: string;
   source_type?: 'document' | 'web';
   url?: string;
   title?: string;
@@ -71,10 +77,16 @@ interface ChatMessage {
   isStreaming?: boolean;
 }
 
-const SUGGESTED_PROMPTS = [
+const SINGLE_DOC_PROMPTS = [
   'Tóm tắt những điểm chính của tài liệu này',
   'Các yêu cầu và kỹ năng quan trọng nhất là gì?',
   'Liệt kê các thông tin chi tiết và số liệu nổi bật',
+];
+
+const MULTI_DOC_PROMPTS = [
+  'So sánh sự khác biệt và điểm tương đồng chính giữa các tài liệu đang chọn',
+  'Tổng hợp toàn bộ kiến thức/dữ kiện cốt lõi từ các tài liệu này',
+  'Lập bảng đối chiếu các thông số quan trọng giữa từng tài liệu',
 ];
 
 export default function App() {
@@ -91,6 +103,7 @@ export default function App() {
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<number[]>([]);
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [selectedConvId, setSelectedConvId] = useState<number | null>(null);
 
@@ -98,6 +111,7 @@ export default function App() {
   const [totalPages, setTotalPages] = useState<number>(0);
   const [highlightedChunkId, setHighlightedChunkId] = useState<number | null>(null);
   const [activeBBox, setActiveBBox] = useState<BBoxData | null>(null);
+  const [pendingPageJump, setPendingPageJump] = useState<number | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -126,6 +140,7 @@ export default function App() {
     setUser(null);
     setDocuments([]);
     setSelectedDocId(null);
+    setMultiSelectedIds([]);
     setConversations([]);
     setSelectedConvId(null);
     setMessages([]);
@@ -192,6 +207,7 @@ export default function App() {
         const firstReady = data.find((d) => d.status === 'ready') || data[0];
         if (firstReady) {
           setSelectedDocId(firstReady.id);
+          setMultiSelectedIds(firstReady.status === 'ready' ? [firstReady.id] : []);
         }
       }
     } catch (err) {
@@ -212,6 +228,46 @@ export default function App() {
     const timer = setInterval(fetchDocuments, 2500);
     return () => clearInterval(timer);
   }, [documents, token]);
+
+  // Đồng bộ khi người dùng chọn tài liệu chính mới
+  const handleSelectPrimaryDoc = (docId: number) => {
+    setSelectedDocId(docId);
+    setMultiSelectedIds((prev) => (prev.includes(docId) ? prev : [docId]));
+  };
+
+  // Bật/tắt chọn thêm tài liệu vào nhóm Multi-Document Chat
+  const toggleMultiSelectDoc = (e: React.MouseEvent, doc: DocumentItem) => {
+    e.stopPropagation();
+    if (doc.status !== 'ready') return;
+
+    setMultiSelectedIds((prev) => {
+      const exists = prev.includes(doc.id);
+      if (exists) {
+        // Luôn giữ lại ít nhất tài liệu đang mở xem
+        if (prev.length === 1) return prev;
+        const next = prev.filter((id) => id !== doc.id);
+        if (selectedDocId === doc.id && next.length > 0) {
+          setSelectedDocId(next[0]);
+        }
+        return next;
+      } else {
+        if (!selectedDocId) setSelectedDocId(doc.id);
+        return [...prev, doc.id];
+      }
+    });
+  };
+
+  const handleToggleSelectAllReady = () => {
+    const readyIds = documents.filter((d) => d.status === 'ready').map((d) => d.id);
+    if (readyIds.length === 0) return;
+
+    if (multiSelectedIds.length === readyIds.length) {
+      setMultiSelectedIds(selectedDocId ? [selectedDocId] : [readyIds[0]]);
+    } else {
+      setMultiSelectedIds(readyIds);
+      if (!selectedDocId) setSelectedDocId(readyIds[0]);
+    }
+  };
 
   const fetchConversations = async (docId: number) => {
     if (!token) return;
@@ -275,11 +331,16 @@ export default function App() {
 
   useEffect(() => {
     if (selectedDocId && token) {
-      setCurrentPage(1);
+      if (pendingPageJump !== null) {
+        setCurrentPage(pendingPageJump);
+        setPendingPageJump(null);
+      } else {
+        setCurrentPage(1);
+        setActiveBBox(null);
+        setHighlightedChunkId(null);
+        fetchConversations(selectedDocId);
+      }
       setTotalPages(0);
-      setActiveBBox(null);
-      setHighlightedChunkId(null);
-      fetchConversations(selectedDocId);
     }
   }, [selectedDocId]);
 
@@ -308,6 +369,7 @@ export default function App() {
 
       await fetchDocuments();
       setSelectedDocId(data.doc_id);
+      setMultiSelectedIds([data.doc_id]);
       setSelectedConvId(null);
       setCurrentPage(1);
       setActiveBBox(null);
@@ -330,9 +392,14 @@ export default function App() {
       });
       const updated = documents.filter((d) => d.id !== docId);
       setDocuments(updated);
+      setMultiSelectedIds((prev) => prev.filter((id) => id !== docId));
+
       if (selectedDocId === docId) {
         const nextDoc = updated.find((d) => d.status === 'ready') || updated[0];
         setSelectedDocId(nextDoc ? nextDoc.id : null);
+        if (nextDoc && nextDoc.status === 'ready') {
+          setMultiSelectedIds([nextDoc.id]);
+        }
         setMessages([]);
         setActiveBBox(null);
       }
@@ -371,9 +438,23 @@ export default function App() {
     page: number,
     chunkId?: number,
     bbox?: BBoxData,
-    msgCitations?: Citation[]
+    msgCitations?: Citation[],
+    targetDocId?: number
   ) => {
     if (page <= 0) return;
+
+    // Nếu citation thuộc một tài liệu khác trong nhóm Multi-Doc -> chuyển PDF Viewer sang file đó
+    if (targetDocId && targetDocId !== selectedDocId) {
+      const targetDocExists = documents.some((d) => d.id === targetDocId);
+      if (targetDocExists) {
+        setPendingPageJump(Math.max(1, page));
+        if (chunkId !== undefined) setHighlightedChunkId(chunkId);
+        setActiveBBox(bbox && Object.keys(bbox).length > 0 ? bbox : null);
+        setSelectedDocId(targetDocId);
+        return;
+      }
+    }
+
     const targetPage =
       totalPages > 0 ? Math.min(Math.max(1, page), totalPages) : Math.max(1, page);
     setCurrentPage(targetPage);
@@ -409,6 +490,11 @@ export default function App() {
     setActiveBBox(null);
     setBannerError(null);
 
+    const activeDocIds =
+      multiSelectedIds.length > 0
+        ? Array.from(new Set([selectedDocId, ...multiSelectedIds]))
+        : [selectedDocId];
+
     const userMsg: ChatMessage = {
       id: Date.now().toString(),
       role: 'user',
@@ -420,7 +506,10 @@ export default function App() {
       id: assistantId,
       role: 'assistant',
       content: '',
-      statusText: 'Đang khởi tạo...',
+      statusText:
+        activeDocIds.length > 1
+          ? `Đang khởi tạo đối chiếu ${activeDocIds.length} tài liệu...`
+          : 'Đang khởi tạo...',
       isStreaming: true,
     };
 
@@ -432,6 +521,7 @@ export default function App() {
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           document_id: selectedDocId,
+          document_ids: activeDocIds,
           query: userQuery,
           conversation_id: selectedConvId,
         }),
@@ -666,15 +756,56 @@ export default function App() {
   }
 
   const renderFormattedContent = (text: string, msgCitations?: Citation[]) => {
-    const parts = text.split(/(\[Trang\s+\d+\]|\[Web\s+\d+\])/gi);
+    // Hỗ trợ cả trích dẫn đơn `[Trang X]` và trích dẫn đa tài liệu `[Tên file - Trang X]`
+    const parts = text.split(/(\[(?:[^\]]+\s-\s)?Trang\s+\d+\]|\[Web\s+\d+\])/gi);
     return parts.map((part, index) => {
-      const pageMatch = part.match(/^\[Trang\s+(\d+)\]$/i);
-      if (pageMatch) {
-        const pageNum = parseInt(pageMatch[1], 10);
+      const multiPageMatch = part.match(/^\[(.+?)\s-\sTrang\s+(\d+)\]$/i);
+      if (multiPageMatch) {
+        const docName = multiPageMatch[1].trim();
+        const pageNum = parseInt(multiPageMatch[2], 10);
+        const matchedCit = msgCitations?.find(
+          (c) =>
+            c.page_number === pageNum &&
+            c.document_title &&
+            c.document_title.toLowerCase().includes(docName.toLowerCase())
+        );
         return (
           <button
             key={index}
-            onClick={() => jumpToCitation(pageNum, undefined, undefined, msgCitations)}
+            onClick={() =>
+              jumpToCitation(
+                pageNum,
+                matchedCit?.chunk_id,
+                matchedCit?.bbox,
+                msgCitations,
+                matchedCit?.document_id
+              )
+            }
+            className="mx-1 inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-0.5 text-xs font-semibold text-emerald-300 ring-1 ring-inset ring-emerald-400/40 transition hover:bg-emerald-500 hover:text-white"
+            title={`Mở ${docName} - Trang ${pageNum}`}
+          >
+            <BookOpen className="h-3 w-3" />
+            {docName.length > 22 ? `${docName.slice(0, 20)}…` : docName} · Tr.{pageNum}
+          </button>
+        );
+      }
+
+      const pageMatch = part.match(/^\[Trang\s+(\d+)\]$/i);
+      if (pageMatch) {
+        const pageNum = parseInt(pageMatch[1], 10);
+        const matchedCit = msgCitations?.find((c) => c.page_number === pageNum);
+        return (
+          <button
+            key={index}
+            onClick={() =>
+              jumpToCitation(
+                pageNum,
+                matchedCit?.chunk_id,
+                matchedCit?.bbox,
+                msgCitations,
+                matchedCit?.document_id
+              )
+            }
             className="mx-1 inline-flex items-center gap-1 rounded-md bg-indigo-500/20 px-2 py-0.5 text-xs font-semibold text-indigo-300 ring-1 ring-inset ring-indigo-400/40 transition hover:bg-indigo-500 hover:text-white"
             title={`Nhảy tới Trang ${pageNum} và tô sáng đoạn trích dẫn`}
           >
@@ -747,6 +878,8 @@ export default function App() {
   };
 
   const selectedDoc = documents.find((d) => d.id === selectedDocId);
+  const readyDocsCount = documents.filter((d) => d.status === 'ready').length;
+  const isMultiDocMode = multiSelectedIds.length > 1;
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[#0B0F19] text-slate-100">
@@ -760,7 +893,7 @@ export default function App() {
               </div>
               <div>
                 <h1 className="text-sm font-bold tracking-tight text-white">DocuMind AI</h1>
-                <p className="text-[11px] font-medium text-indigo-400">Corrective RAG + Web</p>
+                <p className="text-[11px] font-medium text-indigo-400">Multi-Doc Hybrid RAG</p>
               </div>
             </div>
             <button
@@ -799,23 +932,49 @@ export default function App() {
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   Tài liệu ({documents.length}/10)
                 </span>
+                {readyDocsCount > 1 && (
+                  <button
+                    onClick={handleToggleSelectAllReady}
+                    className="text-[10px] font-medium text-indigo-400 hover:text-indigo-300 hover:underline"
+                    title="Tích chọn nhiều tài liệu để hỏi đáp & so sánh chéo"
+                  >
+                    {multiSelectedIds.length === readyDocsCount ? 'Bỏ chọn chéo' : 'Chọn tất cả'}
+                  </button>
+                )}
               </div>
               <div className="space-y-1">
                 {documents.map((doc) => {
-                  const isSelected = doc.id === selectedDocId;
+                  const isPrimary = doc.id === selectedDocId;
+                  const isChecked = multiSelectedIds.includes(doc.id);
                   return (
                     <div
                       key={doc.id}
-                      onClick={() => setSelectedDocId(doc.id)}
+                      onClick={() => handleSelectPrimaryDoc(doc.id)}
                       title={doc.error_message || doc.filename}
-                      className={`group flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
-                        isSelected
-                          ? 'bg-gradient-to-r from-indigo-600/20 to-blue-600/10 text-white ring-1 ring-indigo-500/40'
+                      className={`group flex cursor-pointer items-center justify-between rounded-xl px-2.5 py-2 text-xs transition ${
+                        isPrimary
+                          ? 'bg-gradient-to-r from-indigo-600/25 to-blue-600/10 text-white ring-1 ring-indigo-500/50'
+                          : isChecked
+                          ? 'bg-emerald-500/10 text-slate-200 ring-1 ring-emerald-500/30'
                           : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
-                        <FileText className="h-3.5 w-3.5 flex-shrink-0 text-indigo-400" />
+                        {doc.status === 'ready' ? (
+                          <button
+                            onClick={(e) => toggleMultiSelectDoc(e, doc)}
+                            className="flex-shrink-0 text-slate-400 transition hover:text-indigo-400"
+                            title="Tích chọn để đối chiếu đa tài liệu"
+                          >
+                            {isChecked ? (
+                              <CheckSquare className="h-3.5 w-3.5 text-emerald-400" />
+                            ) : (
+                              <Square className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        ) : (
+                          <FileText className="h-3.5 w-3.5 flex-shrink-0 text-indigo-400" />
+                        )}
                         <span className="truncate font-medium">{doc.filename}</span>
                       </div>
 
@@ -1022,6 +1181,12 @@ export default function App() {
             <span className="text-xs font-semibold text-slate-200">
               Trợ lý Phân tích Tài liệu & Web
             </span>
+            {isMultiDocMode && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                <Layers className="h-3 w-3" />
+                Đang đối chiếu {multiSelectedIds.length} tài liệu
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {messages.length > 0 && (
@@ -1053,21 +1218,25 @@ export default function App() {
                 Xin chào {user?.full_name}, bạn cần phân tích gì?
               </h2>
               <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-slate-400">
-                Ưu tiên trích xuất chính xác từ file PDF/DOCX và tự động tìm kiếm Internet nếu thông tin nằm ngoài tài liệu.
+                {isMultiDocMode
+                  ? `Đang bật chế độ đối chiếu chéo ${multiSelectedIds.length} tài liệu. Mọi trích dẫn sẽ gắn rõ tên file và số trang.`
+                  : 'Ưu tiên trích xuất chính xác từ file PDF/DOCX và tự động tìm kiếm Internet nếu thông tin nằm ngoài tài liệu.'}
               </p>
 
               {selectedDoc?.status === 'ready' && (
                 <div className="mt-6 flex w-full max-w-md flex-col gap-2">
-                  {SUGGESTED_PROMPTS.map((prompt, idx) => (
-                    <button
-                      key={idx}
-                      onClick={() => sendQuery(prompt)}
-                      className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-left text-xs text-slate-300 transition hover:border-indigo-500/50 hover:bg-slate-800/90 hover:text-white"
-                    >
-                      <span>{prompt}</span>
-                      <Send className="h-3.5 w-3.5 text-indigo-400" />
-                    </button>
-                  ))}
+                  {(isMultiDocMode ? MULTI_DOC_PROMPTS : SINGLE_DOC_PROMPTS).map(
+                    (prompt, idx) => (
+                      <button
+                        key={idx}
+                        onClick={() => sendQuery(prompt)}
+                        className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 text-left text-xs text-slate-300 transition hover:border-indigo-500/50 hover:bg-slate-800/90 hover:text-white"
+                      >
+                        <span>{prompt}</span>
+                        <Send className="h-3.5 w-3.5 text-indigo-400" />
+                      </button>
+                    )
+                  )}
                 </div>
               )}
             </div>
@@ -1145,7 +1314,7 @@ export default function App() {
                                 </span>
                               </div>
                               <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-300">
-                                {cit.text_snippet}
+                                {cit.text_snippet || cit.snippet}
                               </p>
                             </a>
                           );
@@ -1156,7 +1325,13 @@ export default function App() {
                           <button
                             key={cit.chunk_id}
                             onClick={() =>
-                              jumpToCitation(cit.page_number, cit.chunk_id, cit.bbox)
+                              jumpToCitation(
+                                cit.page_number,
+                                cit.chunk_id,
+                                cit.bbox,
+                                undefined,
+                                cit.document_id
+                              )
                             }
                             className={`flex flex-col rounded-xl border p-2.5 text-left transition ${
                               isHighlighted
@@ -1164,17 +1339,22 @@ export default function App() {
                                 : 'border-slate-800 bg-[#0B0F19]/80 hover:border-slate-700 hover:bg-slate-800/60'
                             }`}
                           >
-                            <div className="flex items-center justify-between">
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-400">
-                                <BookOpen className="h-3 w-3" />
-                                Trang {cit.page_number}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="inline-flex min-w-0 items-center gap-1 text-[11px] font-semibold text-indigo-400">
+                                <BookOpen className="h-3 w-3 flex-shrink-0" />
+                                {cit.document_title && (
+                                  <span className="truncate text-emerald-300">
+                                    {cit.document_title} ·
+                                  </span>
+                                )}
+                                <span className="flex-shrink-0">Trang {cit.page_number}</span>
                               </span>
-                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                              <span className="flex-shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                                 Chunk #{cit.chunk_id}
                               </span>
                             </div>
                             <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-slate-400">
-                              {cit.text_snippet}
+                              {cit.text_snippet || cit.snippet}
                             </p>
                           </button>
                         );
@@ -1212,6 +1392,8 @@ export default function App() {
                   ? 'Hãy chọn hoặc tải lên tài liệu trước...'
                   : selectedDoc.status !== 'ready'
                   ? 'Tài liệu đang được xử lý embedding...'
+                  : isMultiDocMode
+                  ? `Đặt câu hỏi so sánh hoặc tra cứu trên ${multiSelectedIds.length} tài liệu đang chọn...`
                   : 'Nhập câu hỏi về tài liệu hoặc tra cứu thêm từ Internet...'
               }
               className="flex-1 bg-transparent text-sm text-white placeholder-slate-500 focus:outline-none disabled:opacity-50"
