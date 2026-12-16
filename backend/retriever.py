@@ -259,21 +259,33 @@ def get_document_overview_chunks(
 
     per_doc_limit = max(4, max_chunks // len(doc_ids))
     sql = text("""
-        WITH numbered AS (
+        WITH bucketed AS (
             SELECT
                 dc.id AS chunk_id,
                 dc.document_id,
                 d.filename AS document_title,
                 dc.content,
                 dc.page_number,
-                NTILE(:per_doc_limit) OVER (PARTITION BY dc.document_id ORDER BY dc.page_number ASC, dc.id ASC) AS bucket,
-                ROW_NUMBER() OVER (
-                    PARTITION BY dc.document_id, NTILE(:per_doc_limit) OVER (PARTITION BY dc.document_id ORDER BY dc.page_number ASC, dc.id ASC)
-                    ORDER BY dc.id ASC
-                ) AS rn
+                NTILE(:per_doc_limit) OVER (
+                    PARTITION BY dc.document_id
+                    ORDER BY dc.page_number ASC, dc.id ASC
+                ) AS bucket
             FROM document_chunks dc
             JOIN documents d ON d.id = dc.document_id
             WHERE dc.document_id = ANY(:doc_ids)
+        ),
+        numbered AS (
+            SELECT
+                chunk_id,
+                document_id,
+                document_title,
+                content,
+                page_number,
+                ROW_NUMBER() OVER (
+                    PARTITION BY document_id, bucket
+                    ORDER BY chunk_id ASC
+                ) AS rn
+            FROM bucketed
         )
         SELECT chunk_id, document_id, document_title, content, page_number
         FROM numbered
