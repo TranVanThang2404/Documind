@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
 RERANKER_MODEL = os.getenv("RERANKER_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-2.5-flash")
 
 _embeddings_model = GoogleGenerativeAIEmbeddings(
     model=EMBEDDING_MODEL,
@@ -20,11 +21,21 @@ _embeddings_model = GoogleGenerativeAIEmbeddings(
     output_dimensionality=1024,
 )
 
-_reranker_llm = ChatGoogleGenerativeAI(
+_primary_reranker = ChatGoogleGenerativeAI(
     model=RERANKER_MODEL,
     google_api_key=GEMINI_API_KEY,
     temperature=0.0,
+    max_retries=1,
 )
+
+_fallback_reranker = ChatGoogleGenerativeAI(
+    model=FALLBACK_MODEL,
+    google_api_key=GEMINI_API_KEY,
+    temperature=0.0,
+    max_retries=1,
+)
+
+_reranker_llm = _primary_reranker.with_fallbacks([_fallback_reranker])
 
 
 def _extract_text(content: Any) -> str:

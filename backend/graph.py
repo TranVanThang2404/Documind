@@ -14,12 +14,24 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 MAIN_MODEL = os.getenv("MAIN_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-2.5-flash")
 
-llm = ChatGoogleGenerativeAI(
+_primary_llm = ChatGoogleGenerativeAI(
     model=MAIN_MODEL,
     google_api_key=GEMINI_API_KEY,
     temperature=0.1,
+    max_retries=2,
 )
+
+_fallback_llm = ChatGoogleGenerativeAI(
+    model=FALLBACK_MODEL,
+    google_api_key=GEMINI_API_KEY,
+    temperature=0.1,
+    max_retries=2,
+)
+
+# Tự động retry khi gặp 503/429 và chuyển sang FALLBACK_MODEL nếu model chính quá tải
+llm = _primary_llm.with_fallbacks([_fallback_llm])
 
 
 def _extract_text(content: Any) -> str:
@@ -111,7 +123,9 @@ def contextualize_node(state: GraphState) -> Dict[str, Any]:
 
 def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
     db = SessionLocal()
-    is_positional = _is_document_positional_query(state["standalone_query"]) or _is_document_positional_query(state["query"])
+    is_positional = _is_document_positional_query(
+        state["standalone_query"]
+    ) or _is_document_positional_query(state["query"])
 
     try:
         try:
@@ -132,7 +146,9 @@ def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
 
         # Nếu hỏi theo vị trí ("câu 2 phần 1", "bài 3"...) -> bổ sung thêm các chunk đầu tài liệu để không bỏ sót
         if is_positional:
-            ordered_chunks = get_all_chunks_ordered(db=db, document_id=state["document_id"])
+            ordered_chunks = get_all_chunks_ordered(
+                db=db, document_id=state["document_id"]
+            )
             existing_ids = {d["chunk_id"] for d in top_docs}
             for c in ordered_chunks[:10]:
                 if c["chunk_id"] not in existing_ids:
@@ -157,7 +173,9 @@ def retrieve_and_rerank_node(state: GraphState) -> Dict[str, Any]:
     if not top_docs:
         return {"documents": [], "used_web_search": False, "web_results": []}
 
-    preview = "\n---\n".join([f"[Trang {d['page_number']}]: {d['content'][:400]}" for d in top_docs])
+    preview = "\n---\n".join(
+        [f"[Trang {d['page_number']}]: {d['content'][:400]}" for d in top_docs]
+    )
     grade_prompt = (
         "Bạn là bộ lọc kiểm tra độ liên quan. Hãy xem các đoạn trích từ tài liệu dưới đây có chứa thông tin "
         "để trả lời trực tiếp hoặc liên quan đến câu hỏi của người dùng hay không.\n"
