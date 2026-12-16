@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Document, Page, pdfjs } from 'react-pdf';
 import { Loader2, ZoomIn, ZoomOut } from 'lucide-react';
+import 'react-pdf/dist/Page/AnnotationLayer.css';
+import 'react-pdf/dist/Page/TextLayer.css';
 
 // Cấu hình PDF.js worker từ CDN khớp phiên bản
 pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
@@ -133,12 +135,12 @@ export const PdfHighlightViewer: React.FC<PdfHighlightViewerProps> = ({
         }
       >
         {/* inline-block + leading-none khóa kích thước khung bọc bằng đúng canvas PDF */}
-        <div className="relative inline-block overflow-hidden rounded-lg leading-none shadow-2xl ring-1 ring-slate-700">
+        <div className="relative inline-block overflow-hidden rounded-lg leading-none shadow-2xl ring-1 ring-slate-700 select-text">
           <Page
             pageNumber={currentPage}
             width={containerWidth * scale}
-            renderTextLayer={false}
-            renderAnnotationLayer={false}
+            renderTextLayer={true}
+            renderAnnotationLayer={true}
           />
 
           {/* Lớp phủ Highlight BBox màu vàng phát sáng khớp 100% canvas */}
