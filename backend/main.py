@@ -23,6 +23,7 @@ try:
 except ImportError:
     generate_follow_up_questions = None
 
+from semantic_cache import lookup_semantic_cache, store_semantic_cache
 from database import SessionLocal, engine
 from models import Document, DocumentStatus, User, Conversation, Message, Base
 from auth import (
@@ -50,17 +51,8 @@ ALLOWED_EXTENSIONS = (".pdf", ".docx")
 RAG_CACHE_TTL_SECONDS = int(os.getenv("RAG_CACHE_TTL_SECONDS", "86400"))  # 24 giờ
 
 
-def _build_rag_cache_key(user_id: int, doc_ids: List[int], query: str) -> str:
-    """Chuẩn hóa câu hỏi + danh sách tài liệu đã sắp xếp để tạo khóa cache nhất quán."""
-    normalized_q = re.sub(r"\s+", " ", query.strip().lower())
-    sorted_docs = ",".join(str(d) for d in sorted(set(doc_ids)))
-    raw_sig = f"u:{user_id}|docs:{sorted_docs}|q:{normalized_q}"
-    digest = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
-    return f"rag_cache:u:{user_id}:{digest}"
-
-
 async def _invalidate_user_rag_cache(redis_pool, user_id: int):
-    """Dọn dẹp toàn bộ cache RAG của user khi danh sách tài liệu thay đổi."""
+    """Dọn dẹp toàn bộ cache RAG (Exact + Semantic) của user khi danh sách tài liệu thay đổi."""
     try:
         cursor = b"0"
         pattern = f"rag_cache:u:{user_id}:*"
@@ -420,7 +412,7 @@ def delete_conversation(
     return {"message": "Conversation deleted"}
 
 
-# --- SSE CHAT STREAM + REDIS RAG CACHE (< 50ms) + SMART FOLLOW-UP + ANTI-SPAM LOCK ---
+# --- SSE CHAT STREAM + EXACT & SEMANTIC CACHE + SMART FOLLOW-UP + ANTI-SPAM LOCK ---
 @app.post("/api/chat/stream")
 async def chat_stream(
     payload: ChatRequest,
@@ -512,7 +504,6 @@ async def chat_stream(
 
         conv_id = conv.id
         user_id = current_user.id
-        cache_key = _build_rag_cache_key(user_id, target_doc_ids, payload.query)
     except HTTPException:
         raise
     except Exception as e:
@@ -526,59 +517,57 @@ async def chat_stream(
                 "data": json.dumps({"conversation_id": conv_id}),
             }
 
-            # 1. Kiểm tra Redis RAG Cache (< 50ms)
-            cached_raw = await app.state.redis_pool.get(cache_key)
-            if cached_raw:
+            # 1. Kiểm tra Exact + Semantic Cache trong Redis
+            cached_payload, hit_type, query_vec = await lookup_semantic_cache(
+                app.state.redis_pool, user_id, target_doc_ids, payload.query
+            )
+            if cached_payload:
+                cached_answer = cached_payload.get("answer", "")
+                cached_citations = cached_payload.get("citations", [])
+                cached_suggestions = cached_payload.get("suggestions", [])
+
+                if hit_type == "semantic":
+                    sim = cached_payload.get("similarity", 0.0)
+                    status_msg = f"⚡ Truy xuất từ Semantic Cache (độ tương đồng {sim * 100:.1f}%)..."
+                else:
+                    status_msg = "⚡ Truy xuất tức thì từ bộ nhớ đệm Redis (< 50ms)..."
+
+                logger.info(f"[RAG Cache HIT:{hit_type}] user={user_id}")
+                yield {
+                    "event": "status",
+                    "data": json.dumps({"message": status_msg}, ensure_ascii=False),
+                }
+                yield {
+                    "event": "token",
+                    "data": json.dumps({"content": cached_answer}, ensure_ascii=False),
+                }
+
+                save_db = SessionLocal()
                 try:
-                    cached_payload = json.loads(
-                        cached_raw.decode("utf-8") if isinstance(cached_raw, bytes) else cached_raw
+                    ai_msg = Message(
+                        conversation_id=conv_id,
+                        role="assistant",
+                        content=cached_answer,
+                        citations=cached_citations,
                     )
-                    cached_answer = cached_payload.get("answer", "")
-                    cached_citations = cached_payload.get("citations", [])
-                    cached_suggestions = cached_payload.get("suggestions", [])
+                    save_db.add(ai_msg)
+                    save_db.commit()
+                finally:
+                    save_db.close()
 
-                    if cached_answer.strip():
-                        logger.info(f"[RAG Cache HIT] key={cache_key}")
-                        yield {
-                            "event": "status",
-                            "data": json.dumps(
-                                {"message": "⚡ Truy xuất tức thì từ bộ nhớ đệm Redis (< 50ms)..."},
-                                ensure_ascii=False,
-                            ),
-                        }
-                        yield {
-                            "event": "token",
-                            "data": json.dumps({"content": cached_answer}, ensure_ascii=False),
-                        }
-
-                        save_db = SessionLocal()
-                        try:
-                            ai_msg = Message(
-                                conversation_id=conv_id,
-                                role="assistant",
-                                content=cached_answer,
-                                citations=cached_citations,
-                            )
-                            save_db.add(ai_msg)
-                            save_db.commit()
-                        finally:
-                            save_db.close()
-
-                        yield {
-                            "event": "citations",
-                            "data": json.dumps({"citations": cached_citations}, ensure_ascii=False),
-                        }
-                        if cached_suggestions:
-                            yield {
-                                "event": "suggestions",
-                                "data": json.dumps(
-                                    {"suggestions": cached_suggestions}, ensure_ascii=False
-                                ),
-                            }
-                        yield {"event": "done", "data": "{}"}
-                        return
-                except Exception as cache_err:
-                    logger.warning(f"[RAG Cache] Parse error, falling back to full pipeline: {cache_err}")
+                yield {
+                    "event": "citations",
+                    "data": json.dumps({"citations": cached_citations}, ensure_ascii=False),
+                }
+                if cached_suggestions:
+                    yield {
+                        "event": "suggestions",
+                        "data": json.dumps(
+                            {"suggestions": cached_suggestions}, ensure_ascii=False
+                        ),
+                    }
+                yield {"event": "done", "data": "{}"}
+                return
 
             # 2. Cache MISS -> Chạy đầy đủ LangGraph Agentic RAG
             initial_state = {
@@ -683,22 +672,18 @@ async def chat_stream(
                         "data": json.dumps({"suggestions": suggestions}, ensure_ascii=False),
                     }
 
-                # Lưu kết quả kèm suggestions vào Redis Cache (TTL 24h)
-                try:
-                    await app.state.redis_pool.set(
-                        cache_key,
-                        json.dumps(
-                            {
-                                "answer": full_answer,
-                                "citations": final_citations,
-                                "suggestions": suggestions,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        ex=RAG_CACHE_TTL_SECONDS,
-                    )
-                except Exception as save_cache_err:
-                    logger.warning(f"[RAG Cache] Save error: {save_cache_err}")
+                # Lưu đồng thời vào Exact + Semantic Cache (TTL 24h)
+                await store_semantic_cache(
+                    redis_pool=app.state.redis_pool,
+                    user_id=user_id,
+                    doc_ids=target_doc_ids,
+                    query=payload.query,
+                    answer=full_answer,
+                    citations=final_citations,
+                    suggestions=suggestions,
+                    query_vec=query_vec,
+                    ttl_seconds=RAG_CACHE_TTL_SECONDS,
+                )
             else:
                 yield {
                     "event": "citations",
