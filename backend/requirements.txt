@@ -26,4 +26,4 @@ minio
 PyJWT
 bcrypt
 ddgs
-bôto
+boto3
