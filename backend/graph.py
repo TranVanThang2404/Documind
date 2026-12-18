@@ -1,6 +1,7 @@
 import os
 import re
 import logging
+import json
 from typing import List, Dict, Any, TypedDict, Optional
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -259,5 +260,38 @@ def build_rag_graph():
 
     return workflow.compile()
 
+def generate_follow_up_questions(
+    query: str,
+    answer: str,
+    context_snippets: str = "",
+) -> List[str]:
+    """Sinh 3 câu hỏi gợi ý đào sâu tiếp theo bám sát nội dung vừa trả lời."""
+    if not answer or len(answer.strip()) < 20:
+        return []
+
+    prompt = (
+        "Dựa trên câu hỏi của người dùng và câu trả lời dưới đây, hãy gợi ý đúng 3 câu hỏi tiếp theo "
+        "ngắn gọn (dưới 14 từ mỗi câu) để người dùng có thể bấm hỏi đào sâu hơn về tài liệu.\n"
+        "Yêu cầu:\n"
+        "- Viết bằng tiếng Việt tự nhiên, sát với nội dung đã có.\n"
+        "- Chỉ trả về mảng JSON gồm 3 chuỗi, ví dụ: [\"Câu hỏi 1?\", \"Câu hỏi 2?\", \"Câu hỏi 3?\"]. "
+        "Không thêm giải thích hay markdown.\n\n"
+        f"Câu hỏi gốc: {query}\n\n"
+        f"Câu trả lời: {answer[:1500]}\n"
+    )
+    if context_snippets:
+        prompt += f"\nTrích đoạn tài liệu liên quan: {context_snippets[:800]}\n"
+
+    try:
+        # Tận dụng model nhẹ/nhanh sẵn có (_primary_llm hoặc _primary_reranker)
+        res = _primary_reranker.invoke([HumanMessage(content=prompt)])
+        raw = res.content if isinstance(res.content, str) else str(res.content)
+        cleaned = raw.strip().replace("```json", "").replace("```", "").strip()
+        items = json.loads(cleaned)
+        if isinstance(items, list):
+            return [str(q).strip() for q in items if str(q).strip()][:3]
+    except Exception:
+        pass
+    return []
 
 rag_graph = build_rag_graph()

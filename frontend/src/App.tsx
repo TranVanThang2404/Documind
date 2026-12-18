@@ -74,6 +74,7 @@ interface ChatMessage {
   content: string;
   statusText?: string;
   citations?: Citation[];
+  suggestions?: string[];
   isStreaming?: boolean;
 }
 
@@ -229,13 +230,11 @@ export default function App() {
     return () => clearInterval(timer);
   }, [documents, token]);
 
-  // Đồng bộ khi người dùng chọn tài liệu chính mới
   const handleSelectPrimaryDoc = (docId: number) => {
     setSelectedDocId(docId);
     setMultiSelectedIds((prev) => (prev.includes(docId) ? prev : [docId]));
   };
 
-  // Bật/tắt chọn thêm tài liệu vào nhóm Multi-Document Chat
   const toggleMultiSelectDoc = (e: React.MouseEvent, doc: DocumentItem) => {
     e.stopPropagation();
     if (doc.status !== 'ready') return;
@@ -243,7 +242,6 @@ export default function App() {
     setMultiSelectedIds((prev) => {
       const exists = prev.includes(doc.id);
       if (exists) {
-        // Luôn giữ lại ít nhất tài liệu đang mở xem
         if (prev.length === 1) return prev;
         const next = prev.filter((id) => id !== doc.id);
         if (selectedDocId === doc.id && next.length > 0) {
@@ -443,7 +441,6 @@ export default function App() {
   ) => {
     if (page <= 0) return;
 
-    // Nếu citation thuộc một tài liệu khác trong nhóm Multi-Doc -> chuyển PDF Viewer sang file đó
     if (targetDocId && targetDocId !== selectedDocId) {
       const targetDocExists = documents.some((d) => d.id === targetDocId);
       if (targetDocExists) {
@@ -589,6 +586,17 @@ export default function App() {
                 setMessages((prev) =>
                   prev.map((m) =>
                     m.id === assistantId ? { ...m, citations: parsed.citations } : m
+                  )
+                );
+              } else if (
+                currentEvent === 'suggestions' &&
+                Array.isArray(parsed.suggestions)
+              ) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === assistantId
+                      ? { ...m, suggestions: parsed.suggestions }
+                      : m
                   )
                 );
               } else if (currentEvent === 'error') {
@@ -756,7 +764,6 @@ export default function App() {
   }
 
   const renderFormattedContent = (text: string, msgCitations?: Citation[]) => {
-    // Hỗ trợ cả trích dẫn đơn `[Trang X]` và trích dẫn đa tài liệu `[Tên file - Trang X]`
     const parts = text.split(/(\[(?:[^\]]+\s-\s)?Trang\s+\d+\]|\[Web\s+\d+\])/gi);
     return parts.map((part, index) => {
       const multiPageMatch = part.match(/^\[(.+?)\s-\sTrang\s+(\d+)\]$/i);
@@ -1242,7 +1249,7 @@ export default function App() {
             </div>
           )}
 
-          {messages.map((msg) => (
+          {messages.map((msg, idx) => (
             <div
               key={msg.id}
               className={`flex gap-3.5 ${
@@ -1362,6 +1369,32 @@ export default function App() {
                     </div>
                   </div>
                 )}
+
+                {msg.role === 'assistant' &&
+                  idx === messages.length - 1 &&
+                  !msg.isStreaming &&
+                  !isSending &&
+                  msg.suggestions &&
+                  msg.suggestions.length > 0 && (
+                    <div className="mt-3 border-t border-slate-800/80 pt-3">
+                      <div className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-indigo-400">
+                        <Sparkles className="h-3 w-3" />
+                        <span>Gợi ý hỏi tiếp</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {msg.suggestions.map((suggestion, sIdx) => (
+                          <button
+                            key={sIdx}
+                            type="button"
+                            onClick={() => sendQuery(suggestion)}
+                            className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3 py-1.5 text-left text-xs font-medium text-indigo-200 transition hover:border-indigo-400 hover:bg-indigo-500/25 hover:text-white"
+                          >
+                            {suggestion}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
               </div>
 
               {msg.role === 'user' && (

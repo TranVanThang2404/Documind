@@ -18,6 +18,11 @@ from sse_starlette.sse import EventSourceResponse
 import jwt
 
 from graph import rag_graph, _extract_text
+try:
+    from graph import generate_follow_up_questions
+except ImportError:
+    generate_follow_up_questions = None
+
 from database import SessionLocal, engine
 from models import Document, DocumentStatus, User, Conversation, Message, Base
 from auth import (
@@ -89,6 +94,26 @@ def _recover_stuck_documents():
         db.rollback()
     finally:
         db.close()
+
+
+def _safe_generate_suggestions(query: str, answer: str, citations: list) -> List[str]:
+    """Gọi hàm sinh 3 câu hỏi gợi ý đào sâu nếu có sẵn trong graph.py."""
+    if not generate_follow_up_questions or not answer.strip():
+        return []
+    try:
+        snippets = "\n".join(
+            [str(c.get("content", ""))[:250] for c in (citations or [])[:3] if isinstance(c, dict)]
+        )
+        result = generate_follow_up_questions(
+            query=query,
+            answer=answer,
+            context_snippets=snippets,
+        )
+        if isinstance(result, list):
+            return [str(q).strip() for q in result if str(q).strip()][:3]
+    except Exception as e:
+        logger.warning(f"[Follow-up Suggestions] Failed: {e}")
+    return []
 
 
 @asynccontextmanager
@@ -238,7 +263,8 @@ async def upload_document(
         )
 
     try:
-        s3_key = f"users/{current_user.id}/{uuid.uuid4()}_{file.filename}"
+        safe_ext = os.path.splitext(file.filename)[1].lower()
+        s3_key = f"users/{current_user.id}/{uuid.uuid4()}{safe_ext}"
         upload_pdf_bytes(s3_key, file_bytes)
 
         new_doc = Document(
@@ -293,7 +319,7 @@ def get_document_file(
             },
         )
     except Exception as e:
-        logger.error(f"Error streaming PDF from MinIO (s3_key={doc.s3_key}): {str(e)}")
+        logger.error(f"Error streaming PDF from Storage (s3_key={doc.s3_key}): {str(e)}")
         raise HTTPException(status_code=404, detail=f"PDF not found in storage: {str(e)}")
 
 
@@ -394,7 +420,7 @@ def delete_conversation(
     return {"message": "Conversation deleted"}
 
 
-# --- SSE CHAT STREAM + REDIS RAG CACHE (< 50ms) + ANTI-SPAM LOCK ---
+# --- SSE CHAT STREAM + REDIS RAG CACHE (< 50ms) + SMART FOLLOW-UP + ANTI-SPAM LOCK ---
 @app.post("/api/chat/stream")
 async def chat_stream(
     payload: ChatRequest,
@@ -509,6 +535,7 @@ async def chat_stream(
                     )
                     cached_answer = cached_payload.get("answer", "")
                     cached_citations = cached_payload.get("citations", [])
+                    cached_suggestions = cached_payload.get("suggestions", [])
 
                     if cached_answer.strip():
                         logger.info(f"[RAG Cache HIT] key={cache_key}")
@@ -541,6 +568,13 @@ async def chat_stream(
                             "event": "citations",
                             "data": json.dumps({"citations": cached_citations}, ensure_ascii=False),
                         }
+                        if cached_suggestions:
+                            yield {
+                                "event": "suggestions",
+                                "data": json.dumps(
+                                    {"suggestions": cached_suggestions}, ensure_ascii=False
+                                ),
+                            }
                         yield {"event": "done", "data": "{}"}
                         return
                 except Exception as cache_err:
@@ -616,6 +650,7 @@ async def chat_stream(
                             ),
                         }
 
+            suggestions: List[str] = []
             if full_answer.strip():
                 save_db = SessionLocal()
                 try:
@@ -630,23 +665,46 @@ async def chat_stream(
                 finally:
                     save_db.close()
 
-                # Lưu kết quả vào Redis Cache (TTL 24h)
+                # Gửi citations ngay để UX không bị chậm
+                yield {
+                    "event": "citations",
+                    "data": json.dumps({"citations": final_citations}, ensure_ascii=False),
+                }
+
+                # Sinh 3 câu hỏi gợi ý đào sâu
+                suggestions = _safe_generate_suggestions(
+                    query=payload.query,
+                    answer=full_answer,
+                    citations=final_citations,
+                )
+                if suggestions:
+                    yield {
+                        "event": "suggestions",
+                        "data": json.dumps({"suggestions": suggestions}, ensure_ascii=False),
+                    }
+
+                # Lưu kết quả kèm suggestions vào Redis Cache (TTL 24h)
                 try:
                     await app.state.redis_pool.set(
                         cache_key,
                         json.dumps(
-                            {"answer": full_answer, "citations": final_citations},
+                            {
+                                "answer": full_answer,
+                                "citations": final_citations,
+                                "suggestions": suggestions,
+                            },
                             ensure_ascii=False,
                         ),
                         ex=RAG_CACHE_TTL_SECONDS,
                     )
                 except Exception as save_cache_err:
                     logger.warning(f"[RAG Cache] Save error: {save_cache_err}")
+            else:
+                yield {
+                    "event": "citations",
+                    "data": json.dumps({"citations": final_citations}, ensure_ascii=False),
+                }
 
-            yield {
-                "event": "citations",
-                "data": json.dumps({"citations": final_citations}, ensure_ascii=False),
-            }
             yield {"event": "done", "data": "{}"}
 
         except Exception as e:
