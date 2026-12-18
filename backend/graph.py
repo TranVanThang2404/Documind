@@ -285,11 +285,15 @@ def generate_follow_up_questions(
     try:
         raw = _invoke_llm_with_fallback([HumanMessage(content=prompt)])
         cleaned = raw.strip().replace("```json", "").replace("```", "").strip()
-        items = json.loads(cleaned)
+        # Lấy đúng phần mảng [...] nếu LLM có lỡ thêm chữ bên ngoài
+        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+        if match:
+            cleaned = match.group(0)
+        items = json.loads(cleaned, strict=False)
         if isinstance(items, list):
             return [str(q).strip() for q in items if str(q).strip()][:3]
     except Exception as e:
-        logger.warning(f"[generate_follow_up_questions] Error: {e}")
+            logger.warning(f"[generate_follow_up_questions] Error: {e}")
     return []
 
 rag_graph = build_rag_graph()
