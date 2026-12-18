@@ -1,48 +1,74 @@
 import io
 import os
 import shutil
-from minio import Minio
+import logging
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError
 
+logger = logging.getLogger(__name__)
+
+# Đọc cả hai tên biến phổ biến để tránh lệch cấu hình trên Render
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "").strip()
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin123")
-MINIO_BUCKET = os.getenv("MINIO_BUCKET", "documind-pdfs")
+MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "").strip()
+MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "").strip()
+MINIO_BUCKET = (
+    os.getenv("MINIO_BUCKET")
+    or os.getenv("MINIO_BUCKET_NAME")
+    or "documind-files"
+).strip()
+MINIO_REGION = os.getenv("MINIO_REGION", "ap-southeast-1").strip()
 LOCAL_STORAGE_DIR = os.getenv("LOCAL_STORAGE_DIR", "/app/uploads")
 
-minio_client = None
-if MINIO_ENDPOINT:
-    minio_client = Minio(
-        MINIO_ENDPOINT,
-        access_key=MINIO_ACCESS_KEY,
-        secret_key=MINIO_SECRET_KEY,
-        secure=False,
+s3_client = None
+if MINIO_ENDPOINT and MINIO_ACCESS_KEY and MINIO_SECRET_KEY:
+    endpoint_url = MINIO_ENDPOINT
+    if not endpoint_url.startswith(("http://", "https://")):
+        secure = os.getenv("MINIO_SECURE", "true").lower() == "true"
+        scheme = "https" if secure else "http"
+        endpoint_url = f"{scheme}://{endpoint_url}"
+
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=endpoint_url,
+        aws_access_key_id=MINIO_ACCESS_KEY,
+        aws_secret_access_key=MINIO_SECRET_KEY,
+        region_name=MINIO_REGION,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
     )
+    logger.info(f"[Storage] Connected to S3 endpoint: {endpoint_url} | bucket: {MINIO_BUCKET}")
+else:
+    logger.warning("[Storage] S3 env vars not set. Falling back to local ephemeral storage.")
 
 
-class LocalFileStream:
-    """Giả lập object trả về của MinIO với phương thức .stream() và .read()."""
+class StreamWrapper:
+    """Bọc StreamingBody của boto3 hoặc file local để có cùng phương thức .stream() như MinIO cũ."""
 
-    def __init__(self, file_path: str):
-        self._f = open(file_path, "rb")
+    def __init__(self, raw_stream, is_local: bool = False):
+        self._raw = raw_stream
+        self._is_local = is_local
 
     def stream(self, amt: int = 32 * 1024):
         try:
             while True:
-                data = self._f.read(amt)
+                data = self._raw.read(amt)
                 if not data:
                     break
                 yield data
         finally:
-            self._f.close()
+            self.close()
 
     def read(self, amt: int = -1):
-        return self._f.read(amt)
+        return self._raw.read(amt)
 
     def close(self):
-        self._f.close()
+        try:
+            self._raw.close()
+        except Exception:
+            pass
 
     def release_conn(self):
-        self._f.close()
+        self.close()
 
 
 def _get_local_path(s3_key: str) -> str:
@@ -53,22 +79,27 @@ def _get_local_path(s3_key: str) -> str:
 
 
 def ensure_bucket_exists():
-    if minio_client:
-        if not minio_client.bucket_exists(MINIO_BUCKET):
-            minio_client.make_bucket(MINIO_BUCKET)
+    if s3_client:
+        try:
+            s3_client.head_bucket(Bucket=MINIO_BUCKET)
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            if code in ("404", "NoSuchBucket"):
+                try:
+                    s3_client.create_bucket(Bucket=MINIO_BUCKET)
+                except Exception as create_err:
+                    logger.warning(f"[Storage] Bucket auto-create skipped: {create_err}")
     else:
         os.makedirs(LOCAL_STORAGE_DIR, exist_ok=True)
 
 
 def upload_pdf_bytes(s3_key: str, data: bytes, content_type: str = "application/pdf"):
-    ensure_bucket_exists()
-    if minio_client:
-        minio_client.put_object(
-            MINIO_BUCKET,
-            s3_key,
-            io.BytesIO(data),
-            length=len(data),
-            content_type=content_type,
+    if s3_client:
+        s3_client.put_object(
+            Bucket=MINIO_BUCKET,
+            Key=s3_key,
+            Body=data,
+            ContentType=content_type,
         )
     else:
         path = _get_local_path(s3_key)
@@ -77,26 +108,25 @@ def upload_pdf_bytes(s3_key: str, data: bytes, content_type: str = "application/
 
 
 def download_pdf_to_temp(s3_key: str, local_path: str):
-    ensure_bucket_exists()
-    if minio_client:
-        minio_client.fget_object(MINIO_BUCKET, s3_key, local_path)
+    if s3_client:
+        s3_client.download_file(MINIO_BUCKET, s3_key, local_path)
     else:
         src_path = _get_local_path(s3_key)
         shutil.copyfile(src_path, local_path)
 
 
 def get_pdf_stream(s3_key: str):
-    ensure_bucket_exists()
-    if minio_client:
-        return minio_client.get_object(MINIO_BUCKET, s3_key)
+    if s3_client:
+        obj = s3_client.get_object(Bucket=MINIO_BUCKET, Key=s3_key)
+        return StreamWrapper(obj["Body"], is_local=False)
     path = _get_local_path(s3_key)
-    return LocalFileStream(path)
+    return StreamWrapper(open(path, "rb"), is_local=True)
 
 
 def delete_pdf_object(s3_key: str):
     try:
-        if minio_client:
-            minio_client.remove_object(MINIO_BUCKET, s3_key)
+        if s3_client:
+            s3_client.delete_object(Bucket=MINIO_BUCKET, Key=s3_key)
         else:
             path = _get_local_path(s3_key)
             if os.path.exists(path):
