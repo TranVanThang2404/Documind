@@ -283,15 +283,13 @@ def generate_follow_up_questions(
         prompt += f"\nTrích đoạn tài liệu liên quan: {context_snippets[:800]}\n"
 
     try:
-        # Tận dụng model nhẹ/nhanh sẵn có (_primary_llm hoặc _primary_reranker)
-        res = _primary_reranker.invoke([HumanMessage(content=prompt)])
-        raw = res.content if isinstance(res.content, str) else str(res.content)
+        raw = _invoke_llm_with_fallback([HumanMessage(content=prompt)])
         cleaned = raw.strip().replace("```json", "").replace("```", "").strip()
         items = json.loads(cleaned)
         if isinstance(items, list):
             return [str(q).strip() for q in items if str(q).strip()][:3]
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning(f"[generate_follow_up_questions] Error: {e}")
     return []
 
 rag_graph = build_rag_graph()
