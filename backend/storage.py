@@ -8,8 +8,8 @@ from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
 
-# Đọc cả hai tên biến phổ biến để tránh lệch cấu hình trên Render
-MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "").strip()
+# Đọc và tự động xóa khoảng trắng thừa cho tất cả biến cấu hình
+MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "").strip().rstrip("/")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "").strip()
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "").strip()
 MINIO_BUCKET = (
@@ -34,9 +34,16 @@ if MINIO_ENDPOINT and MINIO_ACCESS_KEY and MINIO_SECRET_KEY:
         aws_access_key_id=MINIO_ACCESS_KEY,
         aws_secret_access_key=MINIO_SECRET_KEY,
         region_name=MINIO_REGION,
-        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        ),
     )
-    logger.info(f"[Storage] Connected to S3 endpoint: {endpoint_url} | bucket: {MINIO_BUCKET}")
+    logger.info(
+        f"[Storage] Connected to S3 endpoint: {endpoint_url} | region: {MINIO_REGION} | bucket: {MINIO_BUCKET}"
+    )
 else:
     logger.warning("[Storage] S3 env vars not set. Falling back to local ephemeral storage.")
 
