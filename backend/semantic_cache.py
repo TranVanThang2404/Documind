@@ -132,6 +132,11 @@ async def lookup_semantic_cache(
             )
             best_payload["similarity"] = round(best_score, 4)
             return best_payload, "semantic", query_vec
+        else:
+            logger.info(
+                f"[SemanticCache MISS] items={len(raw_items or [])} | "
+                f"best_score={best_score:.4f} < threshold={threshold} | new='{query[:40]}'"
+            )
     except Exception as e:
         logger.warning(f"[SemanticCache] Semantic lookup error: {e}")
 
