@@ -1,9 +1,10 @@
 import os
+import time
 import tempfile
 import logging
 from typing import List, Dict, Any
 import pymupdf4llm
-from langchain_ollama import OllamaEmbeddings
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from sqlalchemy.orm import Session
 from models import Document, DocumentChunk, DocumentStatus
 from database import engine, Base
@@ -13,8 +14,10 @@ Base.metadata.create_all(bind=engine)
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "bge-m3")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
+EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "30"))
+EMBED_SLEEP_SEC = float(os.getenv("EMBED_SLEEP_SEC", "2.0"))
 
 
 def split_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
@@ -53,8 +56,30 @@ def extract_pdf_pages(file_path: str) -> List[Dict[str, Any]]:
     return extracted
 
 
+def _embed_batch_with_retry(
+    embeddings_model: GoogleGenerativeAIEmbeddings,
+    texts: List[str],
+    max_retries: int = 4,
+) -> List[List[float]]:
+    """Gọi Gemini Embedding theo batch, tự chờ và thử lại nếu chạm rate limit 429."""
+    for attempt in range(max_retries):
+        try:
+            return embeddings_model.embed_documents(texts)
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                wait_sec = 20 * (attempt + 1)
+                logger.warning(
+                    f"Chạm rate limit Gemini Embedding (429). Chờ {wait_sec}s rồi thử lại ({attempt + 1}/{max_retries})..."
+                )
+                time.sleep(wait_sec)
+            else:
+                raise
+    raise RuntimeError("Vượt quá số lần thử lại khi gọi Gemini Embedding API.")
+
+
 def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
-    """Pipeline Multi-user: Kéo PDF từ MinIO -> Parse -> Batch Embed -> Lưu pgvector -> Xóa file tạm."""
+    """Pipeline Multi-user: Kéo PDF -> Parse -> Batch Embed (Gemini + Retry 429) -> Lưu pgvector -> Xóa file tạm."""
     doc = db.query(Document).filter(Document.id == doc_id).first()
     if not doc:
         logger.error(f"Document {doc_id} not found")
@@ -65,7 +90,7 @@ def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
         doc.status = DocumentStatus.PROCESSING
         db.commit()
 
-        # 1. Tải file từ MinIO về file tạm
+        # 1. Tải file từ storage về file tạm
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
             tmp_path = tmp_file.name
         download_pdf_to_temp(s3_key, tmp_path)
@@ -75,17 +100,19 @@ def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
         if not chunk_items:
             raise ValueError("Không trích xuất được nội dung văn bản từ file PDF.")
 
-        # 3. Khởi tạo OllamaEmbeddings
-        embeddings_model = OllamaEmbeddings(
+        # 3. Khởi tạo Gemini Embeddings (1024-dim khớp với pgvector)
+        embeddings_model = GoogleGenerativeAIEmbeddings(
             model=EMBEDDING_MODEL,
-            base_url=OLLAMA_BASE_URL,
+            api_key=GEMINI_API_KEY,
+            output_dimensionality=1024,
         )
 
-        # 4. Batch Embedding & Save
-        for i in range(0, len(chunk_items), 16):
-            batch_items = chunk_items[i : i + 16]
+        # 4. Batch Embedding & Save kèm giãn nhịp tránh 429
+        for i in range(0, len(chunk_items), EMBED_BATCH_SIZE):
+            batch_items = chunk_items[i : i + EMBED_BATCH_SIZE]
             batch_texts = [item["content"] for item in batch_items]
-            embeddings = embeddings_model.embed_documents(batch_texts)
+
+            embeddings = _embed_batch_with_retry(embeddings_model, batch_texts)
 
             for idx, item in enumerate(batch_items):
                 new_chunk = DocumentChunk(
@@ -98,7 +125,13 @@ def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
                 db.add(new_chunk)
 
             db.commit()
-            logger.info(f"Doc {doc_id}: Processed batch {i // 16 + 1}")
+            logger.info(
+                f"Doc {doc_id}: Processed batch {i // EMBED_BATCH_SIZE + 1}/{(len(chunk_items) + EMBED_BATCH_SIZE - 1) // EMBED_BATCH_SIZE}"
+            )
+
+            # Nghỉ nhẹ giữa các batch nếu chưa phải batch cuối
+            if i + EMBED_BATCH_SIZE < len(chunk_items):
+                time.sleep(EMBED_SLEEP_SEC)
 
         doc.status = DocumentStatus.READY
         db.commit()
