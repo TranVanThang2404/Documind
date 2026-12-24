@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import tempfile
 import logging
@@ -16,8 +17,8 @@ logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001")
-EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "30"))
-EMBED_SLEEP_SEC = float(os.getenv("EMBED_SLEEP_SEC", "2.0"))
+EMBED_BATCH_SIZE = int(os.getenv("EMBED_BATCH_SIZE", "15"))
+EMBED_SLEEP_SEC = float(os.getenv("EMBED_SLEEP_SEC", "12.0"))
 
 
 def split_text(text: str, chunk_size: int = 800, overlap: int = 150) -> List[str]:
@@ -59,16 +60,17 @@ def extract_pdf_pages(file_path: str) -> List[Dict[str, Any]]:
 def _embed_batch_with_retry(
     embeddings_model: GoogleGenerativeAIEmbeddings,
     texts: List[str],
-    max_retries: int = 4,
+    max_retries: int = 5,
 ) -> List[List[float]]:
-    """Gọi Gemini Embedding theo batch, tự chờ và thử lại nếu chạm rate limit 429."""
+    """Gọi Gemini Embedding theo batch, đọc đúng retryDelay từ lỗi 429 và tự chờ."""
     for attempt in range(max_retries):
         try:
             return embeddings_model.embed_documents(texts)
         except Exception as e:
             err_str = str(e)
             if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-                wait_sec = 20 * (attempt + 1)
+                match = re.search(r"retry in (\d+(?:\.\d+)?)s", err_str)
+                wait_sec = int(float(match.group(1))) + 3 if match else 30 * (attempt + 1)
                 logger.warning(
                     f"Chạm rate limit Gemini Embedding (429). Chờ {wait_sec}s rồi thử lại ({attempt + 1}/{max_retries})..."
                 )
@@ -107,6 +109,8 @@ def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
             output_dimensionality=1024,
         )
 
+        total_batches = (len(chunk_items) + EMBED_BATCH_SIZE - 1) // EMBED_BATCH_SIZE
+
         # 4. Batch Embedding & Save kèm giãn nhịp tránh 429
         for i in range(0, len(chunk_items), EMBED_BATCH_SIZE):
             batch_items = chunk_items[i : i + EMBED_BATCH_SIZE]
@@ -125,11 +129,9 @@ def run_ingestion_pipeline(db: Session, doc_id: int, s3_key: str):
                 db.add(new_chunk)
 
             db.commit()
-            logger.info(
-                f"Doc {doc_id}: Processed batch {i // EMBED_BATCH_SIZE + 1}/{(len(chunk_items) + EMBED_BATCH_SIZE - 1) // EMBED_BATCH_SIZE}"
-            )
+            logger.info(f"Doc {doc_id}: Processed batch {i // EMBED_BATCH_SIZE + 1}/{total_batches}")
 
-            # Nghỉ nhẹ giữa các batch nếu chưa phải batch cuối
+            # Nghỉ giãn nhịp giữa các batch để giữ tốc độ <= 75 chunks/phút
             if i + EMBED_BATCH_SIZE < len(chunk_items):
                 time.sleep(EMBED_SLEEP_SEC)
 
